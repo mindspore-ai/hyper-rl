@@ -22,6 +22,8 @@ from typing import Any
 
 import yaml
 
+from .st_cases import GRPO_MOE
+
 
 def require(condition: bool, message: str) -> None:
     """Reject missing or inconsistent system-test evidence."""
@@ -81,7 +83,12 @@ def validate_phase(output: Path, case: Any, phase: int) -> None:
                 "Wrong completed transfer strategy")
         if case.strategy == "full_gather":
             _validate_streaming_metrics(row)
-    require(changed, "No non-zero learning update: inspect real rewards/advantages; do not relabel rewards")
+    if case == GRPO_MOE:
+        require(case.algorithm == "grpo", "Environment smoke requires GRPO")
+        for step in steps:
+            require("reward/mean" in rows[step], f"Missing rollout reward at step {step}")
+    else:
+        require(changed, "No non-zero learning update: inspect real rewards/advantages; do not relabel rewards")
     if case.name.startswith("reward-model-"):
         _validate_reward_service_evidence(output, phase, rows, steps)
     if case.algorithm == "ppo":

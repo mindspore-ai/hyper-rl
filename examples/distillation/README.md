@@ -185,36 +185,17 @@ Teacher failures propagate across training ranks before Actor updates, without f
 CPU routing/gradient tests do not replace real multi-teacher, long-run learning, or complete benchmarks. With only one actual checkpoint,
 OPD and MOPD routing contracts can be accepted, but real multi-teacher effects cannot be claimed.
 
-Real NPU acceptance uses an independent ST entry. Missing resources cause skips, not passes:
-
-```bash
-example_root=examples/distillation
-export RL_OPD_ST_CONFIG="$example_root/configs/qwen3_4b_opd.yaml"
-export RL_OPD_ST_NPROC=1
-ASCEND_RT_VISIBLE_DEVICES=0 HCCL_IF_BASE_PORT=62600 python -m pytest -vv -s \
-  tests/st/test_distillation_st.py
-```
-
-ST requires at least two real updates, nonzero gradient norms, teacher-supervised tokens, and correct published versions.
-Multi-teacher ST requires prepared real two-teacher configuration; replicas of one checkpoint cannot replace expert validation.
-ST also checks pre-update rollout versus Actor log-probability differences: mean absolute difference defaults to at most 0.1,
-and maximum absolute difference to at most 1.0. Set explicit tolerances through `RL_OPD_ST_MAX_MEAN_LOGPROB_DIFF` and
-`RL_OPD_ST_MAX_LOGPROB_DIFF`; document the basis for tolerance changes in acceptance records.
-Two-step ST validates execution and numerical thresholds. Long-term learning gains require independent held-out evaluation.
-
 ## Implementation and Test Navigation
 
 - [Teacher client and routing][teacher]: `TeacherManager`, raw-token alignment, and service identity.
 - [Distillation objective][objective]: `compute_opd_loss` and pure-OPD requirement selection.
 - [Trainer][trainer]: `_score_teacher_rollout` and TP request ownership.
 - [CPU contract and gradient tests][unit]: Routing, masks, failure propagation, algorithm combinations, and resume identity.
-- [Real ST][system]: Explicit resources and supervision, gradient, and publication assertions.
 
 [teacher]: ../../hyper_rl/distillation/teacher.py
 [objective]: ../../hyper_rl/algorithm/distillation.py
 [trainer]: ../../hyper_rl/trainer/sync.py
 [unit]: ../../../../tests/ut/distillation/test_distillation.py
-[system]: ../../tests/st/test_distillation_st.py
 
 ## Pre-Update Gates and Distillation Monitoring
 

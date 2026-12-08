@@ -339,9 +339,6 @@ TP1 的 PIK 在构造时使用本地上下文。完整模型验收还需核对�
 | 检查 | 入口与判定 |
 | --- | --- |
 | 正常 RL 训推前向 | [两步示例](../examples/consistency/README.md)：每步有效 token 非空、有限，采样 log-prob 最大/平均差值为 0 |
-| CP 算子和模型 | [test_context_parallel.py](../tests/st/test_context_parallel.py)：有效 logits/概率前向逐位对照，完整参数梯度与 CP1 参考比较 |
-| PCP 通信、缓存和发布 | [CP/PCP 系统测试](../tests/st/test_context_parallel.py)：核对专家域、分页 Attention eager/图回放、两个版本的 rollout |
-| PIK、MoE 与推理图 | [算子系统测试](../tests/st/test_unified_execution.py)：TP 投影、专家 dispatch/逆排列、空源行、更新权重后的输出和图回放 |
 
 模型测试将初始参数、有效 token 的全词表 logits、梯度、更新后参数分别与 CP1 基线比较。梯度逐张量要求 `||Δg||₂ <= 0.02*||g_ref||₂ + 1e-7` 且 `max|Δg| <= 0.05*max|g_ref| + 1e-7`；更新后的权重另做 `allclose(atol=.002, rtol=.02)`。两项独立记录，便于区分反向误差与优化器更新后的误差。[逐参数判定](../tests/st/_context_parallel_gradients.py)
 

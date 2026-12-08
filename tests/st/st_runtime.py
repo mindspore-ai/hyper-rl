@@ -25,19 +25,28 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import time
 import uuid
 
 import pytest
 import yaml
 
-from .st_cases import EXAMPLES, Case, prepare_config
+from .st_cases import EXAMPLES, GRPO_MOE, Case, prepare_config
 from .st_evidence import validate_phase, validate_sessions
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 BASE_IMAGE = "swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/hyper-rl:v0.23.0.post1-code-agent-arm64"
 DEFAULT_RESULT_ROOT = ROOT / "output"
+
+
+def host_runner() -> bool:
+    """Select the interpreter running pytest when the host backend is requested."""
+    backend = os.environ.get("RL_ST_BACKEND", "docker")
+    if backend not in ("host", "docker"):
+        raise ValueError("RL_ST_BACKEND must be host or docker")
+    return backend == "host"
 
 
 def available_port() -> int:
@@ -72,6 +81,13 @@ def command(case: Case, model: Path, data: Path, output: Path, image: str,
     env.update(HCCL_IF_BASE_PORT=str(hccl_port),
                HCCL_NPU_SOCKET_PORT_RANGE=f"{hccl_port}-{hccl_port + 99}")
     env["RL_ST_MASTER_PORT"] = str(master_port if master_port is not None else hccl_port - 1)
+    if host_runner():
+        env.update(PYTHONPATH=os.pathsep.join(filter(None, (str(ROOT), os.getenv("PYTHONPATH")))),
+                   PATH=os.pathsep.join((str(Path(sys.executable).parent), os.environ["PATH"])),
+                   HYPER_RL_WEIGHT_MANIFEST_DIR=str(output / "manifests"),
+                   HYPER_RL_ROLLOUT_ARTIFACT_DIR=str(output / "rollouts"))
+        return ["env", "-u", "VLLM_PLUGINS", *(f"{key}={value}" for key, value in env.items()),
+                sys.executable, str(HERE / "_launch.py"), str(output / f"phase-{phase}.yaml"), str(case.world)]
     args = ["docker", "run", "--rm", "--name", name, "--privileged",
             "--network=host", "--shm-size=64g"]
     for key, value in env.items():
@@ -111,11 +127,17 @@ def resources(case: Case) -> tuple[Path, Path, str, list[int]]:
     identity = json.loads((model / "config.json").read_text())
     if identity.get("model_type") != case.family:
         pytest.fail(f"{model_key} has model_type={identity.get('model_type')}, expected {case.family}")
+    if case == GRPO_MOE and (identity.get("num_hidden_layers"), identity.get("num_experts")) != (48, 128):
+        pytest.fail("Expected the full 48-layer, 128-expert Qwen3-30B-A3B checkpoint")
     devices = [int(value) for value in os.environ["RL_ST_DEVICES"].split(",")]
     if len(set(devices)) != len(devices) or any(value < 0 for value in devices):
         pytest.fail("RL_ST_DEVICES must contain unique non-negative physical IDs")
     if len(devices) < case.cards:
         missing(f"{case.name} needs {case.cards} devices")
+    if case == GRPO_MOE and len(devices) != case.cards:
+        pytest.fail(f"Allocate exactly {case.cards} physical NPUs")
+    if host_runner():
+        return model, data, "", devices[:case.cards]
     image = os.environ.get(f"RL_ST_{case.runner.upper()}_IMAGE", BASE_IMAGE)
     if not shutil.which("docker"):
         missing("Docker is required")
@@ -151,7 +173,8 @@ def execute(args: list[str], output: Path, phase: int, name: str, timeout: int, 
                 raise AssertionError(f"Training exited {status}; see {log.name}")
         finally:
             # Docker removes the container on success; this also handles timeout.
-            subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=30, check=False)
+            if not host_runner():
+                subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=30, check=False)
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGTERM)
                 try:
@@ -159,11 +182,21 @@ def execute(args: list[str], output: Path, phase: int, name: str, timeout: int, 
                 except subprocess.TimeoutExpired:
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait()
-            remaining = subprocess.run(["docker", "ps", "-aq", "--filter", f"name=^{name}$"],
+            if host_runner():
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            else:
+                _check_container_cleanup(name, output, image)
+
+
+def _check_container_cleanup(name: str, output: Path, image: str) -> None:
+    remaining = subprocess.run(["docker", "ps", "-aq", "--filter", f"name=^{name}$"],
                                        capture_output=True, timeout=20, check=True)
-            if remaining.stdout.strip():
-                raise AssertionError(f"ST container cleanup incomplete: {name}")
-            _restore_output_owner(output, image)
+    if remaining.stdout.strip():
+        raise AssertionError(f"ST container cleanup incomplete: {name}")
+    _restore_output_owner(output, image)
 
 
 def run_case(case: Case) -> Path:
@@ -172,7 +205,7 @@ def run_case(case: Case) -> Path:
     timeout = int(os.environ.get("RL_ST_TIMEOUT", "1800"))
     if timeout <= 0:
         raise ValueError("RL_ST_TIMEOUT must be positive")
-    output = Path(os.environ.get("RL_ST_RESULT_ROOT", str(DEFAULT_RESULT_ROOT))) / (
+    output = Path(os.environ.get("RL_ST_RESULT_ROOT", str(DEFAULT_RESULT_ROOT))).resolve() / (
         f"{case.name}-{uuid.uuid4().hex[:10]}"
     )
     output.mkdir(parents=True)
@@ -186,7 +219,8 @@ def run_case(case: Case) -> Path:
                 port = available_port()
                 if port not in ports:
                     ports.append(port)
-            config = prepare_config(case, phase, (ports[0], ports[1]), devices)
+            paths = {"model": model, "data": data, "results": output} if host_runner() else {}
+            config = prepare_config(case, phase, (ports[0], ports[1]), devices, **paths)
             (output / f"phase-{phase}.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
             name = f"hyper_rl-st-{uuid.uuid4().hex[:12]}"
             args = command(case, model, data, output, image, devices, phase, name, master_port=ports[2])

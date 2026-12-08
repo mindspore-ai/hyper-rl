@@ -146,37 +146,6 @@ UT 位于 `tests/ut/`，以下为核心验证入口，覆盖 CPU 逻辑和必要
 python -m pytest -q tests/ut/hyper_rl
 ```
 
-## 系统测试
-
-ST 位于 `tests/st/`，由 `test_feature_st.py` 显式启动。
-`_moe_train.py`、`_code_train.py`、`_agent_train.py` 和 `_agent_dp.py` 为子进程 worker；
-已有 dense、PPO 用例仍由 `test_rl_st.py` 独立承载。
-
-两进程 CPU/Gloo 验证比较不等长调用补齐前后的梯度与更新参数，不需要 NPU：
-
-```bash
-python -m pytest -q tests/st/test_feature_st.py::test_agent_dp_padding
-```
-
-真实 MoE/R3 训练使用已有 MoE 配方，准备模型、数据、设备并按需开启 R3：
-
-```bash
-export RL_ST_MOE_CONFIG=/path/to/resolved-moe.yaml
-export RL_ST_WORLD_SIZE=4
-export RL_ST_RESULT_DIR=/path/to/new-results
-export RL_ST_REQUIRED=1
-python -m pytest -q 'tests/st/test_feature_st.py::test_feature_training[moe]'
-```
-
-配置必须与设备数一致，结果目录须为空。code 和 agent 分别使用 `RL_ST_CODE_CONFIG`、
-`RL_ST_AGENT_CONFIG` 与参数 `[code]`、`[agent]`。测试保留两步参数更新与策略版本检查；
-R3 observer 额外验证真实 gate 的 expert ID、当前权重、checkpoint 重算和 router 梯度。
-Agent 用例要求真实多调用及不等行数补齐，不能将未触发的场景记为通过。
-
-SandboxFusion 的独立真实服务测试不需要模型或 NPU，入口与资源配置见 [code 示例](../examples/code/README.zh.md)。
-缺少资源时 skip 不算通过；设置 `RL_ST_REQUIRED=1` 后，缺失配置会失败。
-所有运行结果写入独立输出目录，不纳入版本管理。
-
 ## 验证范围与限制
 
 | 路径 | 已有功能覆盖 | 结论限制 |

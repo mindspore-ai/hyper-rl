@@ -343,9 +343,6 @@ Codex 和 DeepSeek 除各自子配置外，还必须满足以下共享约束：
 
 逐调用轨迹、episode GRPO、DP 补齐及工具失败归因的 CPU 合同位于 `tests/ut/` 的
 `data/`、`agentic/` 和 `trainer/` 模块；入口清单见[功能验证说明](moe_code_agent.zh.md#单元测试)。
-`tests/st/test_feature_st.py` 提供独立两进程 Gloo 梯度验证及真实 agent 训练入口。
-Gloo 验证不需要模型；真实训练须显式配置 CLI/SDK、模型、数据、设备与具有不等调用的任务，
-并保留真实参数更新、策略版本和零损失补齐断言。CPU 用例及资源缺失时的 skip 不能代替真机验收。
 
 ## 异步 Codex 多轮任务
 

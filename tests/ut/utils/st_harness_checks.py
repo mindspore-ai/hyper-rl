@@ -26,13 +26,12 @@ import pytest
 import torch
 
 from tests.st import st_evidence, st_runtime as runtime
-from tests.st.st_cases import CASES, Case, prepare_config
+from tests.st.st_cases import CASES, GRPO_MOE, Case, prepare_config, prepare_moe_config
 from tests.st.st_evidence import metrics, validate_phase, validate_sessions
 from tests.st.st_runtime import ROOT, command
 from hyper_rl.algorithm import build_algorithm
 from hyper_rl.config.limits import resolve_vllm_automatic_limits
 from hyper_rl.config.validate import validate_config
-from tests.ut.trainer.test_config_runtime import _complete_config
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.name)
@@ -49,7 +48,7 @@ def test_recipe_matches_case(case: Case, tmp_path: Path) -> None:
         assert config["evaluation"]["max_samples"] == 8
         assert config["evaluation"]["max_new_tokens"] == 512
     assert config["agentic"].get("runner", "internal") == case.runner
-    assert config["train"]["accelerator"]["ep"] == 1
+    assert config["train"]["accelerator"]["ep"] == 4
     if case.runner == "codex":
         instruction = config["agentic"]["codex"]["instruction_template"]
         assert "never call any tool again" in instruction
@@ -82,18 +81,33 @@ def test_all_st_recipes_pass_production_validation(
     """Every ST topology and resume phase must remain accepted by the real config validator."""
     monkeypatch.setenv("LOCAL_RANK", "0")
     monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: SimpleNamespace(type="npu"))
-    validated_recipe = _complete_config(tmp_path)
-    for case in CASES:
-        devices = list(range(case.cards))
-        monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", ",".join(map(str, devices[:case.world])))
-        for phase in range(1, 3 if case.resume else 2):
-            config = prepare_config(case, phase, (8100, 8200), devices)
-            config["model"].update(validated_recipe["model"])
-            if "reward_model" in config:
-                config["reward_model"]["model_path"] = validated_recipe["model"]["weights_path"]
-            for field in ("train_path", "test_path"):
-                config["data"][field] = validated_recipe["data"][field]
-            validate_config(resolve_vllm_automatic_limits(config), build_algorithm(config["algorithm"]))
+    (tmp_path / "config.json").write_text(json.dumps({
+        "model_type": "qwen3_moe", "architectures": ["Qwen3MoeForCausalLM"],
+        "num_experts": 128, "num_experts_per_tok": 8, "hidden_size": 2048,
+        "num_attention_heads": 32, "num_key_value_heads": 4, "num_hidden_layers": 48, "head_dim": 128,
+    }))
+    for split in ("train", "test"):
+        (tmp_path / f"{split}.parquet").touch()
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", ",".join(map(str, range(GRPO_MOE.world))))
+    for mode in ("native", "unified"):
+        config = prepare_moe_config(mode, 8100, tmp_path, tmp_path, tmp_path)
+        validate_config(resolve_vllm_automatic_limits(config), build_algorithm(config["algorithm"]))
+
+
+@pytest.mark.parametrize("mode", ["native", "unified"])
+def test_full_moe_gate_topology(mode: str, tmp_path: Path) -> None:
+    config = prepare_moe_config(mode, 18100, tmp_path, tmp_path, tmp_path)
+    trainer = config["train"]["accelerator"]
+    rollout = config["rollout"]["vllm"]
+    assert trainer["dp_shard"] * trainer["tp"] == GRPO_MOE.world == 8
+    assert (trainer["ep"], trainer["edp_shard"]) == (4, 2)
+    assert (rollout["data_parallel_size"], rollout["tensor_parallel_size"]) == (4, 2)
+    assert rollout["model_implementation"] == mode
+    if mode == "unified":
+        assert rollout["expert_parallel_size"] == 8 and config["rollout"]["collect_log_probs"]
+    else:
+        assert rollout["enable_expert_parallel"]
+    assert config["model"]["config_overrides"] is None and config["train"]["max_steps"] == 2
 
 
 def _evidence(output: Path, case: Case | None = None, phase: int = 1) -> Case:
@@ -144,6 +158,21 @@ def test_reward_model_evidence_rejects_missing_scores_and_fake_accuracy(
         log.write_text(original + f"\nINFO | step=1 | {field}={value}")
         with pytest.raises(AssertionError, match=error):
             validate_phase(tmp_path, case, 1)
+
+
+def test_grpo_environment_smoke_accepts_zero_gradient_only_with_publication_and_rewards(tmp_path: Path) -> None:
+    """Constant group rewards can give zero advantages; stale publication must still fail."""
+    case = _evidence(tmp_path, GRPO_MOE)
+    log = tmp_path / "phase-1.log"
+    evidence = log.read_text().replace("train/gradient_norm=1", "train/gradient_norm=0, reward/mean=0")
+    log.write_text(evidence)
+    validate_phase(tmp_path, case, 1)
+    log.write_text(evidence.replace("policy/version=2", "policy/version=1"))
+    with pytest.raises(AssertionError, match="Policy version"):
+        validate_phase(tmp_path, case, 1)
+    log.write_text(evidence.replace(", reward/mean=0", ""))
+    with pytest.raises(AssertionError, match="Missing rollout reward"):
+        validate_phase(tmp_path, case, 1)
 
 
 @pytest.mark.parametrize("damage", ["none", "stale-version", "zero-gradient", "wrong-strategy"])

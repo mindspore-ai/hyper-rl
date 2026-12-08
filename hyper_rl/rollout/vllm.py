@@ -970,6 +970,7 @@ class VLLMGenerationEngine:
         for key, option in (
             ("enable_prefix_caching", "--enable-prefix-caching"),
             ("enable_chunked_prefill", "--enable-chunked-prefill"),
+            ("async_scheduling", "--async-scheduling"),
         ):
             if key in self._config:
                 command.append(option if bool(self._config[key]) else f"--no-{option[2:]}")
