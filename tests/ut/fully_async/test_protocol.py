@@ -27,7 +27,6 @@ from unittest.mock import patch
 
 import torch
 
-import hyper_rl
 
 from hyper_rl.algorithm import GRPOAlgorithm, GRPOConfig
 from hyper_rl.algorithm.loss import build_algorithm
@@ -41,6 +40,7 @@ from hyper_rl.data.experience import build_experience_batch, ExperiencePreparer
 from hyper_rl.data.episodes import episode_rows
 from hyper_rl.rollout.base import GenerationSettings
 from hyper_rl.utils.async_audit import ActorLossAudit, EventTrace
+from tests.support.repo_paths import repo_root
 from tests.ut.fully_async.support import group
 
 
@@ -298,7 +298,7 @@ class TestAsyncConfig(unittest.TestCase):
 
     def test_task_recipes_pass_common_validation_without_loading_models(self):
         """Test task recipes pass common validation without loading models."""
-        root = Path(hyper_rl.__file__).resolve().parents[1] / "examples/fully_async/configs"
+        root = repo_root(__file__) / "examples/fully_async/configs"
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             (directory / "config.json").write_text(json.dumps({

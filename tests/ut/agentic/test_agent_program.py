@@ -280,57 +280,61 @@ class TestAgentProgram(unittest.IsolatedAsyncioTestCase):
 
     async def test_only_explicit_terminal_model_failure_can_receive_zero(self) -> None:
         """Past model errors cannot mask a later service fault or unexplained process failure."""
-        args = _arguments()
-        captured = {"policy_version": 3, "completions": [_record(0, [1], [2])]}
-        with patch.object(harness, "_load_reward_callable", return_value=lambda *values: 1.0):
-            program = harness.CodexAgentProgram(
-                args["prompt"], 3, 0, "http://gateway", {"reward_callable": "example:reward"}, 9,
-            )
-        with (
-            patch.object(program, "_write_codex_config"),
-            patch.object(program, "_validate_version", new=AsyncMock()),
-            patch.object(program, "_run_codex", new=AsyncMock(side_effect=RuntimeError("program failed"))),
-            patch.object(harness, "_http_json", return_value=captured),
-        ):
-            for origin in (None, "infrastructure", "unknown"):
-                captured["failure"] = (None if origin is None else
-                                       {"failure_origin": origin, "trainable": False})
-                with self.assertRaises(RuntimeError):
-                    await program._run_registered("session", Path("/tmp"), Path("/tmp"), Path("/tmp"), 1.0)
-            captured["failure"] = {"failure_origin": "model", "trainable": True,
-                                   "failure_reason": "tool_format_budget_exhausted"}
-            rows = await program._run_registered("session", Path("/tmp"), Path("/tmp"), Path("/tmp"), 1.0)
-            self.assertEqual(rows[0].reward, 0)
-            self.assertEqual(rows[0].metadata["failure_origin"], "model")
-            self.assertEqual(rows[0].token_ids.tolist(), [1, 2])
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            args = _arguments()
+            captured = {"policy_version": 3, "completions": [_record(0, [1], [2])]}
+            with patch.object(harness, "_load_reward_callable", return_value=lambda *values: 1.0):
+                program = harness.CodexAgentProgram(
+                    args["prompt"], 3, 0, "http://gateway", {"reward_callable": "example:reward"}, 9,
+                )
+            with (
+                patch.object(program, "_write_codex_config"),
+                patch.object(program, "_validate_version", new=AsyncMock()),
+                patch.object(program, "_run_codex", new=AsyncMock(side_effect=RuntimeError("program failed"))),
+                patch.object(harness, "_http_json", return_value=captured),
+            ):
+                for origin in (None, "infrastructure", "unknown"):
+                    captured["failure"] = (None if origin is None else
+                                           {"failure_origin": origin, "trainable": False})
+                    with self.assertRaises(RuntimeError):
+                        await program._run_registered("session", directory, directory, directory, 1.0)
+                captured["failure"] = {"failure_origin": "model", "trainable": True,
+                                       "failure_reason": "tool_format_budget_exhausted"}
+                rows = await program._run_registered("session", directory, directory, directory, 1.0)
+                self.assertEqual(rows[0].reward, 0)
+                self.assertEqual(rows[0].metadata["failure_origin"], "model")
+                self.assertEqual(rows[0].token_ids.tolist(), [1, 2])
 
     async def test_completed_budget_keeps_all_calls_and_router_traces_with_zero_reward(self) -> None:
         """A confirmed budget exit truncates the full episode without weakening route requirements."""
-        args = _arguments()
-        termination = {"reason": "max_completions", "limit": 2, "completed": 2, "policy_version": 3}
-        records = [_router_record(0, [1, 2], [3, 9], 0), _router_record(1, [7, 8], [4, 9], 2)]
-        captured = {"policy_version": 3, "failure": None, "termination": termination, "completions": records}
-        reward = Mock(return_value=1.0)
-        with patch.object(harness, "_load_reward_callable", return_value=reward):
-            program = harness.CodexAgentProgram(args["prompt"], 3, 0, "http://gateway", {"max_turns": 2}, 9)
-        with (
-            patch.object(program, "_write_codex_config"),
-            patch.object(program, "_validate_version", new=AsyncMock()),
-            patch.object(program, "_run_codex",
-                         new=AsyncMock(side_effect=harness._CompletionBudgetExit(2, "http://gateway/responses"))),
-            patch.object(program, "_admin_request", new=AsyncMock(return_value=captured)),
-        ):
-            rows = await program._run_registered("session", Path("/tmp"), Path("/tmp"), Path("/tmp"), 1.0)
-            self.assertEqual(len(rows), 2)
-            self.assertTrue(all(row.reward == 0 and row.truncated and row.terminal_reason == "max_completions"
-                                for row in rows))
-            self.assertTrue(all(row.router_trace is not None for row in rows))
-            self.assertEqual([row.metadata["call_index"] for row in rows], [0, 1])
-            self.assertEqual(rows[1].router_trace.expert_ids[0, 0].tolist(), [2, 3])
-            reward.assert_not_called()
-            del records[1]["routed_experts"]
-            with self.assertRaisesRegex(ValueError, "payload"):
-                await program._run_registered("session", Path("/tmp"), Path("/tmp"), Path("/tmp"), 1.0)
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            args = _arguments()
+            termination = {"reason": "max_completions", "limit": 2, "completed": 2, "policy_version": 3}
+            records = [_router_record(0, [1, 2], [3, 9], 0), _router_record(1, [7, 8], [4, 9], 2)]
+            captured = {"policy_version": 3, "failure": None, "termination": termination, "completions": records}
+            reward = Mock(return_value=1.0)
+            with patch.object(harness, "_load_reward_callable", return_value=reward):
+                program = harness.CodexAgentProgram(args["prompt"], 3, 0, "http://gateway", {"max_turns": 2}, 9)
+            with (
+                patch.object(program, "_write_codex_config"),
+                patch.object(program, "_validate_version", new=AsyncMock()),
+                patch.object(program, "_run_codex",
+                             new=AsyncMock(side_effect=harness._CompletionBudgetExit(2, "http://gateway/responses"))),
+                patch.object(program, "_admin_request", new=AsyncMock(return_value=captured)),
+            ):
+                rows = await program._run_registered("session", directory, directory, directory, 1.0)
+                self.assertEqual(len(rows), 2)
+                self.assertTrue(all(row.reward == 0 and row.truncated and row.terminal_reason == "max_completions"
+                                    for row in rows))
+                self.assertTrue(all(row.router_trace is not None for row in rows))
+                self.assertEqual([row.metadata["call_index"] for row in rows], [0, 1])
+                self.assertEqual(rows[1].router_trace.expert_ids[0, 0].tolist(), [2, 3])
+                reward.assert_not_called()
+                del records[1]["routed_experts"]
+                with self.assertRaisesRegex(ValueError, "payload"):
+                    await program._run_registered("session", directory, directory, directory, 1.0)
 
     def test_cli_budget_exit_matches_real_terminal_and_rejects_other_errors(self) -> None:
         """Known budget retries may follow intermediate text, while an independent error still fails."""
@@ -351,6 +355,9 @@ class TestAgentProgram(unittest.IsolatedAsyncioTestCase):
 
     async def test_budget_does_not_hide_unknown_execution_or_infrastructure_failure(self) -> None:
         """Gateway budget evidence cannot turn a timeout, transport fault or version mismatch into reward."""
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        directory = Path(temporary.name)
         termination = {"reason": "max_completions", "limit": 1, "completed": 1, "policy_version": 3}
         captured = {"policy_version": 3, "failure": None, "termination": termination,
                     "completions": [_record(0, [1], [2])]}
@@ -364,14 +371,14 @@ class TestAgentProgram(unittest.IsolatedAsyncioTestCase):
             patch.object(program, "_admin_request", new=AsyncMock(return_value=captured)),
         ):
             with self.assertRaisesRegex(RuntimeError, "timed out"):
-                await program._run_registered("session", Path("/tmp"), Path("/tmp"), Path("/tmp"), 1.0)
+                await program._run_registered("session", directory, directory, directory, 1.0)
             run.side_effect = harness._CompletionBudgetExit(1, "http://gateway/responses")
             captured["failure"] = {"failure_origin": "infrastructure", "trainable": False, "failure_reason": "HTTP"}
             with self.assertRaisesRegex(RuntimeError, "untrainable"):
-                await program._run_registered("session", Path("/tmp"), Path("/tmp"), Path("/tmp"), 1.0)
+                await program._run_registered("session", directory, directory, directory, 1.0)
             captured.update(failure=None, policy_version=4)
             with self.assertRaisesRegex(RuntimeError, "different policy version"):
-                await program._run_registered("session", Path("/tmp"), Path("/tmp"), Path("/tmp"), 1.0)
+                await program._run_registered("session", directory, directory, directory, 1.0)
 
     async def test_successful_harness_cleans_descendants_holding_output_pipes(self) -> None:
         """A detached tool in the same group cannot hold successful episode capture open."""

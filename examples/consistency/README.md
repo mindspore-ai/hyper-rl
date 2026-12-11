@@ -249,29 +249,3 @@ rg 'CONSISTENCY_CHECK|CONSISTENCY_PASS' "$RESULT_ROOT/run/train.log"
 默认短响应可能产生全零任务奖励，因此示例的成功不能单独证明非零梯度或学习效果。
 需要非零更新时使用下述测试夹具：它只提供明确的交替奖励，采样、模型计算、optimizer 和发布仍走真实路径。
 梯度正确性另由完整参数对照检查，不由两步采样概率检查代替。
-
-## 组件与非零更新检查
-
-在已安装本仓及固定数值依赖的环境中，显式选择空闲设备：
-
-```bash
-# 真实 EP 路由、不等长及空源行、图回放与训练梯度。
-RL_EP_ST_DEVICES=0,1,2,3 RL_EP_ST_SIZE=4 RL_EP_ST_MODEL=/path/to/Qwen3-MoE-4L \
-  pytest -q tests/st/test_unified_execution.py::test_unified_expert_parallel
-
-# CP Attention、完整测试模型的 CP1/CP2 logits 与逐参数梯度。
-RL_CP_ST_DEVICES=0,1,2,3 \
-  pytest -q tests/st/test_context_parallel.py -k 'test_context_parallel_attention or test_context_parallel_model'
-
-# 跨 PCP 专家域、权重映射及分页 Attention。
-RL_PCP_ST_DEVICES=0,1,2,3 RL_UNIFIED_ST_MODEL=/path/to/Qwen3-MoE-4L \
-  pytest -q tests/st/test_context_parallel.py -k 'prefill_context_parallel_mesh or prefill_context_parallel_attention'
-
-# 两次非零更新及发布；该 YAML 内的模型、数据和结果路径必须对当前环境有效。
-RL_PCP_ST_DEVICES=0,1,2,3 \
-  RL_PCP_ST_RL_CONFIG=examples/consistency/configs/qwen3_moe_4l_cp_rl.yaml \
-  pytest -q tests/st/test_context_parallel.py::test_prefill_context_parallel_rl
-```
-
-执行范围和梯度容差见 [统一执行验收](../../docs/unified_execution_guide.md#支持范围与验收)。
-这两份配置聚焦不同并行布局的前向一致性；跨机、大 EP、长上下文性能需要单独验收。

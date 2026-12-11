@@ -22,8 +22,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import hyper_rl
 import hyper_rl.config.validate as config_module
+from tests.support.repo_paths import repo_root
 import torch
 from hyper_rl.algorithm import build_algorithm
 from hyper_rl.config.limits import resolve_vllm_automatic_limits
@@ -165,7 +165,7 @@ def test_colocated_reward_model_config_rejects_conflicts(
     validated_recipe: dict, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Check RM ownership, scoring callback and service ports before startup."""
-    recipe = Path(hyper_rl.__file__).resolve().parent.parent / "examples/gsm8k/configs/qwen3_4b_gsm8k_model_reward.yaml"
+    recipe = repo_root(__file__) / "examples/gsm8k/configs/qwen3_4b_gsm8k_model_reward.yaml"
     config = load_config(str(recipe), [])
     rollout = config["rollout"]["vllm"]
     world = rollout["tensor_parallel_size"] * rollout["data_parallel_size"]

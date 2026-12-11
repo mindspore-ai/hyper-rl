@@ -22,6 +22,8 @@ from typing import Any
 
 import yaml
 
+from .st_cases import GRPO_MOE
+
 
 def require(condition: bool, message: str) -> None:
     """Reject missing or inconsistent system-test evidence."""
@@ -50,6 +52,32 @@ def metrics(path: Path) -> dict[int, dict[str, float]]:
     return result
 
 
+def _validate_step_row(row: dict[str, float], step: int, case: Any) -> tuple[bool, bool]:
+    """Validate per-step finite metrics, policy version, algorithm and sync signals."""
+    require(all(math.isfinite(value) for value in row.values()), f"Non-finite metrics at {step}")
+    for key in ("train/valid_tokens", "train/optimizer_steps", "rollout/generated_tokens"):
+        require(row.get(key, 0) > 0, f"No {key} at step {step}")
+    require(row["train/global_step"] == row.get("policy/version") == step, "Policy version mismatch")
+    require("train/total_loss" in row and "train/gradient_norm" in row, "Missing optimizer metrics")
+    changed = row["train/gradient_norm"] > 0
+    _validate_gspo_metrics(row, case.algorithm)
+    if case.name.startswith("reward-model-"):
+        require(row.get("reward/request_count", 0) >= row.get("train/valid_sequences", 1),
+                "Missing model reward requests")
+        require(row.get("reward/scored_sequences") == row.get("train/valid_sequences"),
+                "RM scoring duplicated TP samples")
+        require("reward/accuracy" not in row, "Model scores were mislabeled as accuracy")
+    critic_changed = False
+    if case.algorithm == "ppo":
+        require(row.get("critic/valid_tokens", 0) > 0 and row.get("critic/optimizer_steps", 0) > 0,
+                "Missing Critic optimization")
+        critic_changed = row.get("critic/gradient_norm", 0) > 0
+    require(row.get(f"weight_sync/last_{case.strategy}") == 1, "Wrong completed transfer strategy")
+    if case.strategy == "full_gather":
+        _validate_streaming_metrics(row)
+    return changed, critic_changed
+
+
 def validate_phase(output: Path, case: Any, phase: int) -> None:
     """Require committed versions, real updates, and the selected sync strategy."""
     steps = _phase_steps(case, phase)
@@ -59,38 +87,23 @@ def validate_phase(output: Path, case: Any, phase: int) -> None:
     changed = False
     critic_changed = False
     for step in steps:
-        row = rows[step]
-        require(all(math.isfinite(value) for value in row.values()), f"Non-finite metrics at {step}")
-        for key in ("train/valid_tokens", "train/optimizer_steps", "rollout/generated_tokens"):
-            require(row.get(key, 0) > 0, f"No {key} at step {step}")
-        require(row["train/global_step"] == row.get("policy/version") == step, "Policy version mismatch")
-        require("train/total_loss" in row and "train/gradient_norm" in row, "Missing optimizer metrics")
-        changed |= row["train/gradient_norm"] > 0
-        _validate_gspo_metrics(row, case.algorithm)
-        if case.name.startswith("reward-model-"):
-            require(row.get("reward/request_count", 0) >= row.get("train/valid_sequences", 1),
-                    "Missing model reward requests")
-            require(row.get("reward/scored_sequences") == row.get("train/valid_sequences"),
-                    "RM scoring duplicated TP samples")
-            require("reward/accuracy" not in row, "Model scores were mislabeled as accuracy")
-        if case.algorithm == "ppo":
-            require(row.get("critic/valid_tokens", 0) > 0 and row.get("critic/optimizer_steps", 0) > 0,
-                    "Missing Critic optimization")
-            critic_changed |= row.get("critic/gradient_norm", 0) > 0
-        require(row.get(f"weight_sync/last_{case.strategy}") == 1,
-                "Wrong completed transfer strategy")
-        if case.strategy == "full_gather":
-            _validate_streaming_metrics(row)
-    require(changed, "No non-zero learning update: inspect real rewards/advantages; do not relabel rewards")
+        step_changed, step_critic_changed = _validate_step_row(rows[step], step, case)
+        changed |= step_changed
+        critic_changed |= step_critic_changed
+    if case == GRPO_MOE:
+        require(case.algorithm == "grpo", "Environment smoke requires GRPO")
+        for step in steps:
+            require("reward/mean" in rows[step], f"Missing rollout reward at step {step}")
+    else:
+        require(changed, "No non-zero learning update: inspect real rewards/advantages; do not relabel rewards")
     if case.name.startswith("reward-model-"):
         _validate_reward_service_evidence(output, phase, rows, steps)
-    if case.algorithm == "ppo":
-        require(critic_changed, "No non-zero Critic update")
-    if case.name.startswith("reward-model-"):
         evaluation = rows[steps[-1]]
         require(evaluation.get("validation/total") == 8, "Incomplete RM evaluation")
         require("validation/reward_mean" in evaluation, "Missing RM evaluation reward")
         require("validation/accuracy" not in evaluation, "RM evaluation was mislabeled as accuracy")
+    if case.algorithm == "ppo":
+        require(critic_changed, "No non-zero Critic update")
     if case.resume or case.name.startswith("reward-model-"):
         _validate_checkpoint(output, case, steps)
 

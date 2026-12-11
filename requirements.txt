@@ -1,4 +1,4 @@
-hyper_parallel==1.2.0.dev20261128+gcb2dabb5
+hyper_parallel>=1.2.0.dev0
 torch>=2.9
 pandas>=2
 pyarrow>=14

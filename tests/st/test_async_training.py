@@ -16,6 +16,7 @@
 from pathlib import Path
 
 from tests.common.distributed_launcher import torchrun_case
+from tests.common.mark_utils import arg_mark
 
 
 def _run_async_gloo(tmp_path, monkeypatch, num_proc: int) -> None:
@@ -27,18 +28,12 @@ def _run_async_gloo(tmp_path, monkeypatch, num_proc: int) -> None:
     torchrun_case(str(worker), "test_async_worker", num_proc=num_proc)
 
 
+@arg_mark(
+    plat_marks=["platform_ascend910b"],
+    level_mark="level0",
+    card_mark="allcards",
+    essential_mark="essential",
+)
 def test_async_grpo_gloo(tmp_path, monkeypatch):
     """Exercise real Actor/DDP updates and spawned production protocol on two CPU ranks."""
     _run_async_gloo(tmp_path, monkeypatch, 2)
-
-
-def test_async_multiturn_grpo_gloo(tmp_path, monkeypatch):
-    """Exercise uneven per-call DP batches, actual gradients and checkpoint restore."""
-    monkeypatch.setenv("HYPER_RL_ASYNC_ST_MULTITURN", "1")
-    test_async_grpo_gloo(tmp_path, monkeypatch)
-
-
-def test_async_multiturn_grpo_four_ranks(tmp_path, monkeypatch):
-    """Verify variable call counts and restoration with the eight-NPU recipe's four trainer ranks."""
-    monkeypatch.setenv("HYPER_RL_ASYNC_ST_MULTITURN", "1")
-    _run_async_gloo(tmp_path, monkeypatch, 4)

@@ -346,9 +346,6 @@ The following files define complete configurations:
 
 CPU contracts for per-call trajectories, episode GRPO, DP padding, and tool-failure attribution live in `tests/ut/`
 `data/`, `agentic/`, and `trainer/`; see [feature validation](moe_code_agent.md#unit-tests) for entry points.
-`tests/st/test_feature_st.py` provides independent two-process Gloo gradient validation and real agent-training entry points.
-Gloo validation needs no model. Real training requires explicit CLI/SDK, models, data, devices, and tasks with unequal call counts,
-retaining real parameter-update, policy-version, and zero-loss-padding assertions. CPU tests and missing-resource skips do not replace real-device acceptance.
 
 ## Asynchronous Codex Multi-Turn Tasks
 

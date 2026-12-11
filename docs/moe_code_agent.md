@@ -150,37 +150,6 @@ UT resides in `tests/ut/`. Core entry points below cover CPU logic and necessary
 python -m pytest -q tests/ut/hyper_rl
 ```
 
-## System Tests
-
-ST resides in `tests/st/`, explicitly launched by `test_feature_st.py`.
-`_moe_train.py`, `_code_train.py`, `_agent_train.py`, and `_agent_dp.py` are subprocess workers;
-existing dense and PPO cases in `test_rl_st.py` remain independent.
-
-Two-process CPU/Gloo validation compares gradients and updated parameters before/after unequal-call padding, without NPUs:
-
-```bash
-python -m pytest -q tests/st/test_feature_st.py::test_agent_dp_padding
-```
-
-Real MoE/R3 training uses existing MoE recipes. Prepare models, data, and devices, enabling R3 as needed:
-
-```bash
-export RL_ST_MOE_CONFIG=/path/to/resolved-moe.yaml
-export RL_ST_WORLD_SIZE=4
-export RL_ST_RESULT_DIR=/path/to/new-results
-export RL_ST_REQUIRED=1
-python -m pytest -q 'tests/st/test_feature_st.py::test_feature_training[moe]'
-```
-
-Configuration must match device count, and the results directory must be empty. Code and agent cases use `RL_ST_CODE_CONFIG`,
-`RL_ST_AGENT_CONFIG`, and parameters `[code]`, `[agent]`. Tests retain two-step parameter-update and policy-version checks.
-The R3 observer additionally verifies actual gate expert IDs, current weights, checkpoint recomputation, and router gradients.
-Agent cases require real multiple calls and unequal-row padding; untriggered scenarios cannot be reported as passes.
-
-Independent real SandboxFusion service tests require neither models nor NPUs; see the [code example](../examples/code/README.md) for entry points and resources.
-Skipping for missing resources is not a pass. With `RL_ST_REQUIRED=1`, missing configuration fails.
-Write all results to independent output directories excluded from version control.
-
 ## Validation Scope and Limitations
 
 | Path | Existing functional coverage | Limits on conclusions |

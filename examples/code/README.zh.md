@@ -113,17 +113,6 @@ python -m pytest -q \
   tests/ut/agentic/test_code_runner.py
 ```
 
-真实沙箱合同测试使用固定正确/错误程序，验证运行异常、超时、输出限制，以及非 root/零有效权限、
-候选依赖独立、网络和跨请求文件隔离；
-服务不可达与响应损坏的失败传播由 UT 覆盖。资源须显式配置，缺失时跳过不算通过：
-
-```bash
-export RL_ST_SANDBOX_ENDPOINT=http://127.0.0.1:18790
-export RL_ST_SANDBOX_RUNTIME_VERSION=sha256:5f5c291ba3d15d9ec20bc3b5695f87f107ee26d39c86817d92283fbd79a0f856
-export RL_ST_REQUIRED=1
-python -m pytest -q tests/st/test_feature_st.py::test_code_sandbox
-```
-
 ### 从宿主机直接启动
 
 使用 [Docker 启动脚本](scripts/run_qwen3_4b_code_docker.sh)。先部署上面的 v2 沙箱，

@@ -25,3 +25,100 @@ include = ["hyper_rl", "hyper_rl.*"]
 [tool.pytest.ini_options]
 testpaths = ["tests/ut"]
 python_files = ["test_*.py", "agentic_ut.py"]
+markers = [
+    "cpu_linux: CPU distributed system test",
+    "platform_ascend910b: requires real Ascend NPU hardware",
+    "level0: RL system acceptance selected by explicit invocation",
+    "level1: extended acceptance selected by explicit invocation",
+    "allcards: device count is specified by the case",
+    "onecard: single-device acceptance scenario",
+    "essential: required acceptance scenario",
+]
+
+[dependency-groups]
+dev = [{ include-group = "test" }, { include-group = "lint" }, { include-group = "build" }]
+test = [
+    "torch==2.10.0",
+    "torch-npu==2.10.0.post7; sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "transformers==5.14.1",
+    "pandas==3.0.6",
+    "pyarrow==24.0.0",
+    "aiohttp",
+    "pytest==8.4.2",
+    "pytest-cov==7.1.0",
+    "coverage==7.16.0",
+    "diff-cover",
+    "pytest-xdist",
+]
+lint = ["pylint==3.3.7", "pre-commit", "lizard", "codespell"]
+build = ["setuptools>=78.1.1", "wheel", "build"]
+gate-npu = [
+    { include-group = "test" },
+    "torchvision==0.25.0",
+    "torchaudio==2.10.0",
+    "vllm==0.30.0+empty",
+    "vllm-ascend==0.30.0",
+    "flash-attn-npu==0.5.0+hpbi1",
+    "arctic-inference==0.1.1",
+    "triton-ascend==3.6.0.post2",
+    "flash-linear-attention-npu-a2==26.9.1",
+    "opencv-python-headless==4.11.0.86",
+]
+smoke-test = [
+    { include-group = "dev" },
+    { include-group = "smoke-test-deps" },
+]
+smoke-test-deps = [
+    "Flask>=3.0",
+    "paramiko==3.4.0",
+    "scp==0.15.0",
+    "addict==2.4.0",
+    "ninja>=1.11.1.3",
+    "flask-restful==0.3.10",
+    "flask-cors==4.0.0",
+    "pytest-timeout==2.2.0",
+]
+
+[tool.uv]
+default-groups = []
+cache-keys = [{ file = "pyproject.toml" }, { file = "setup.py" }, { file = "requirements.txt" }]
+environments = ["sys_platform == 'linux' and platform_machine == 'aarch64' and python_version == '3.12'"]
+# Upstream triton races with triton-ascend's libtriton.so during parallel uv sync.
+exclude-dependencies = ["triton"]
+# Match the pinned consistency stack where upstream package metadata disagrees.
+override-dependencies = [
+    "fastapi[standard]==0.136.0",
+    "numpy==1.26.4",
+    "torch==2.10.0+cpu",
+    "torch-npu==2.10.0.post7",
+    "transformers==5.14.1",
+    "torchvision==0.25.0+cpu",
+    "torchaudio==2.10.0+cpu",
+    "opencv-python-headless==4.11.0.86",
+]
+
+[tool.uv.sources]
+hyper-parallel = { url = "https://repo.mindspore.cn/mindspore/hyper-parallel/version/202611/20261130/master_20261130090956_ee318b14c3a45e22ca194e9c72004e11a6d687ed_newest/unified/aarch64/hyper_parallel-1.2.0.dev0-cp312-cp312-linux_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64' and python_version == '3.12'" }
+torch = { index = "pytorch-cpu" }
+torchvision = { index = "pytorch-cpu" }
+torchaudio = { index = "pytorch-cpu" }
+triton-ascend = { index = "ascend", group = "gate-npu" }
+flash-linear-attention-npu-a2 = { index = "ascend", group = "gate-npu" }
+vllm = { path = ".artifacts/vllm-0.30.0+empty-cp312-cp312-linux_aarch64.whl", group = "gate-npu" }
+arctic-inference = { path = ".artifacts/arctic_inference-0.1.1-cp312-cp312-linux_aarch64.whl", group = "gate-npu" }
+flash-attn-npu = { path = ".artifacts/flash_attn_npu-0.5.0+hpbi1-cp312-cp312-linux_aarch64.whl", group = "gate-npu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "ascend"
+url = "https://repo.huaweicloud.com/ascend/repos/pypi"
+explicit = true
+
+[[tool.uv.index]]
+name = "huaweicloud"
+url = "https://repo.huaweicloud.com/repository/pypi/simple"
+default = true

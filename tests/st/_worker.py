@@ -19,9 +19,25 @@ from pathlib import Path
 import runpy
 import sys
 
+from hyper_rl.cli import main as train_rl_main
+
+
+def _find_entry() -> Path:
+    """Locate scripts/train_rl.py across source checkouts and CI testcase bundles."""
+    here = Path(__file__).resolve()
+    for parent in (here, *here.parents):
+        for base in (parent, parent / "hyper-rl"):
+            candidate = base / "scripts/train_rl.py"
+            if candidate.is_file():
+                return candidate
+    return here.parents[2] / "scripts/train_rl.py"
+
 
 def test_train() -> None:
     """Run one Trainer rank with the case's resolved YAML configuration."""
-    entry = Path(__file__).resolve().parents[2] / "scripts/train_rl.py"
+    entry = _find_entry()
     sys.argv = [str(entry), os.environ["RL_ST_CONFIG"]]
-    runpy.run_path(str(entry), run_name="__main__")
+    if entry.is_file():
+        runpy.run_path(str(entry), run_name="__main__")
+    else:
+        train_rl_main()

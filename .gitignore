@@ -1,6 +1,7 @@
 # --- Build & Install ---
 build/
 output/
+reports/
 dist/
 *.egg-info/
 *.ir
@@ -24,6 +25,7 @@ vendors/
 *.py[cod]
 *.whl
 .venv/
+.venv*/
 venv/
 .ipynb_checkpoints/
 

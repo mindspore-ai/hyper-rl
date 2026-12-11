@@ -113,17 +113,6 @@ python -m pytest -q \
   tests/ut/agentic/test_code_runner.py
 ```
 
-Real sandbox contract tests use fixed correct/incorrect programs to check runtime exceptions, timeouts, output limits, non-root/zero-effective-capability execution,
-independent candidate dependencies, network isolation, and cross-request file isolation.
-UT covers propagation of unreachable-service and corrupted-response failures. Configure resources explicitly; skipping due to missing resources is not a pass:
-
-```bash
-export RL_ST_SANDBOX_ENDPOINT=http://127.0.0.1:18790
-export RL_ST_SANDBOX_RUNTIME_VERSION=sha256:5f5c291ba3d15d9ec20bc3b5695f87f107ee26d39c86817d92283fbd79a0f856
-export RL_ST_REQUIRED=1
-python -m pytest -q tests/st/test_feature_st.py::test_code_sandbox
-```
-
 ### Launch Directly from the Host
 
 Use the [Docker launcher](scripts/run_qwen3_4b_code_docker.sh). Deploy the v2 sandbox above first,

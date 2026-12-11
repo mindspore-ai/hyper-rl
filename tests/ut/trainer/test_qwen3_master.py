@@ -17,7 +17,6 @@
 
 import importlib
 from copy import deepcopy
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -28,7 +27,6 @@ import yaml
 from transformers import Qwen3Config, Qwen3ForCausalLM
 from transformers.models.qwen3.modeling_qwen3 import Qwen3MLP
 
-import hyper_rl
 from hyper_rl.workers.adapters import qwen3
 from hyper_rl.workers.adapters.qwen3 import Qwen3ShardingPlanner as ShardingPlanner
 from hyper_rl.workers.adapters.qwen3 import restore_tied_parameter as _replicate_tied_weights
@@ -51,11 +49,12 @@ from hyper_parallel.models.replacement import apply_module_replacements, compile
 from hyper_parallel.trainer.config import PlanOverride, normalize_distributed_setup_overrides
 from hyper_parallel.trainer.config.resolver import resolve_component
 from tests.support.fake_mesh import FakeDeviceMesh
+from tests.support.repo_paths import repo_root
 
 
 def declared_setup() -> DistributedSetup:
     """Exercise the shipped RL YAML through the actual HP normalization path."""
-    recipe = Path(hyper_rl.__file__).resolve().parents[1] / "examples/gsm8k/configs/qwen3_4b_gsm8k_native_50step.yaml"
+    recipe = repo_root(__file__) / "examples/gsm8k/configs/qwen3_4b_gsm8k_native_50step.yaml"
     raw = yaml.safe_load(recipe.read_text())["train"]["plan_overrides"]
     rules = resolve_component(raw, annotation=list[PlanOverride], path="train.plan_overrides")
     setup = DistributedSetup()

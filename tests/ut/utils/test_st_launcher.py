@@ -21,13 +21,13 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .st_runtime import ROOT
+from tests.st.st_runtime import ROOT
 
 
 def test_launcher_is_framework_free() -> None:
     """The pytest launcher must remain importable without training backends."""
-    env = dict(os.environ, PYTHONPATH=str(Path(__file__).parent.parent) + os.pathsep + str(ROOT))
-    code = ("import sys; import st.test_rl_st; import st.test_feature_st; import st._launch; "
+    env = dict(os.environ, PYTHONPATH=str(ROOT / "tests") + os.pathsep + str(ROOT))
+    code = ("import sys; import st.test_rl_st; import st._launch; "
             "assert not {'torch','torch_npu','hyper_parallel'} & sys.modules.keys()")
     result = subprocess.run([sys.executable, "-c", code], env=env, cwd=ROOT,
                             capture_output=True, text=True, timeout=30, check=False)
@@ -38,7 +38,7 @@ def test_launcher_preserves_rank_logs_after_sigkill(tmp_path: Path) -> None:
     """A killed launcher leaves raw worker evidence on the mounted result directory."""
     config = tmp_path / "phase-1.yaml"
     config.write_text("config")
-    env = dict(os.environ, PYTHONPATH=str(Path(__file__).parent) + os.pathsep + str(ROOT),
+    env = dict(os.environ, PYTHONPATH=str(ROOT / "tests/st") + os.pathsep + str(ROOT),
                RL_ST_MASTER_PORT="29500")
     code = (
         "import os, signal, sys\n"

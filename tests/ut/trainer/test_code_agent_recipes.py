@@ -26,7 +26,7 @@ from unittest.mock import patch
 import yaml
 import torch
 
-import hyper_rl
+from tests.support.repo_paths import repo_root
 from hyper_rl.algorithm import build_algorithm
 from hyper_rl.config.schema import build_model_registration
 from hyper_rl.config.resolve import build_runtime_config
@@ -65,7 +65,7 @@ class TestCodeAgentRecipes(unittest.TestCase):
         prepare_data({"train": train, "validation": validation}, self.path / "prepared", repeats=4)
 
     def _config(self, model: str = "qwen3_8_27b") -> dict:
-        recipes = Path(hyper_rl.__file__).resolve().parent.parent / "examples/swe_smith/configs"
+        recipes = repo_root(__file__) / "examples/swe_smith/configs"
         config = yaml.safe_load((recipes / f"{model}.yaml").read_text(encoding="utf-8"))
         config["model"].update(weights_path=str(self.path), tokenizer_path=str(self.path))
         config["data"].update(train_path=str(self.path / "prepared/train.parquet"),

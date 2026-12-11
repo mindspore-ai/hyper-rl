@@ -18,12 +18,10 @@ from __future__ import annotations
 import json
 import os
 import unittest
-from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Optional
 from unittest.mock import MagicMock, patch
 
-import hyper_rl
 import torch
 import yaml
 from torch import nn
@@ -55,11 +53,12 @@ from hyper_rl.workers.engine.materialization import register_qwen3_materializati
 from hyper_rl.workers.engine.model import ModelRegistration
 from hyper_rl.workers.adapters.qwen3 import Qwen3ShardingPlanner
 from tests.support.fake_mesh import FakeDeviceMesh, FakeSubMesh
+from tests.support.repo_paths import repo_root
 
 
 def consistency_recipe(name: str) -> dict:
     """Read the distributed example that ships with the installed RL package."""
-    recipe = Path(hyper_rl.__file__).resolve().parent.parent / "examples/consistency/configs" / name
+    recipe = repo_root(__file__) / "examples/consistency/configs" / name
     return yaml.safe_load(recipe.read_text(encoding="utf-8"))
 
 

@@ -19,6 +19,7 @@ from contextlib import nullcontext
 from dataclasses import asdict
 import json
 import math
+import os
 from pathlib import Path
 
 import torch
@@ -41,9 +42,9 @@ def create_checkpoint(path, family):
                'max_position_embeddings': 16384, 'attention_dropout': 0.0, 'tie_word_embeddings': False}
     if family == 'qwen3_moe':
         options.update(num_experts=8, num_experts_per_tok=2, moe_intermediate_size=256)
-        model = Qwen3MoeForCausalLM(Qwen3MoeConfig(**options)).bfloat16()
+        model = Qwen3MoeForCausalLM(Qwen3MoeConfig(**options)).bfloat16()  # pylint: disable=unexpected-keyword-arg
     else:
-        model = Qwen3ForCausalLM(Qwen3Config(**options)).bfloat16()
+        model = Qwen3ForCausalLM(Qwen3Config(**options)).bfloat16()  # pylint: disable=unexpected-keyword-arg
     model.save_pretrained(path)
     if family == 'qwen3_moe':
         # Keep the logical expert-count field used by supported published checkpoints.
@@ -56,6 +57,9 @@ def recipe(args):
     """Keep the production training setup while selecting a small shared checkpoint."""
     base = Path('examples/consistency/configs/qwen3_moe_4l_cp_rl.yaml')
     config = yaml.safe_load(base.read_text(encoding='utf-8'))
+    if data_dir := os.environ.get('RL_ST_DATA'):
+        config['data'].update(train_path=str(Path(data_dir) / 'train.parquet'),
+                              test_path=str(Path(data_dir) / 'test.parquet'))
     if args.family == 'qwen3':
         fixture_path = base.with_name('qwen3_4b_rl.yaml')
         fixture = yaml.safe_load(fixture_path.read_text(encoding='utf-8'))

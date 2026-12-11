@@ -23,14 +23,14 @@ from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-import hyper_rl
+from tests.support.repo_paths import repo_root
 from hyper_rl.trainer.sync import SyncTrainer
 from hyper_rl.trainer.lifecycle import RunLifecycle
 from hyper_rl.utils.failure_reporting import report_failure
 
 def load_sampler_patch() -> ModuleType:
     """Load the sampler patch distributed with the installed RL runtime."""
-    path = Path(hyper_rl.__file__).resolve().parent.parent / "docker/patches/patch_sampler.py"
+    path = repo_root(__file__) / "docker/patches/patch_sampler.py"
     spec = importlib.util.spec_from_file_location("patch_sampler", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

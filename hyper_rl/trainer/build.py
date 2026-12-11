@@ -23,6 +23,9 @@ from dataclasses import replace
 from typing import Any, Mapping, Optional
 import torch
 import torch.distributed as dist
+from hyper_parallel.core.fully_shard.hsdp_utils import GroupInfo
+from hyper_parallel.trainer.config import normalize_distributed_setup_overrides
+from hyper_parallel.trainer.runtime.distributed import create_distributed_setup_from_config, initialize_distributed
 from hyper_rl.workers.targets import TargetPreparer
 from hyper_rl.workers.engine.residency import TrainingResidency
 from hyper_rl.agentic.codex import CodexRuntime
@@ -57,13 +60,11 @@ from hyper_rl.trainer.lifecycle import RunLifecycle
 from hyper_rl.weight_sync.publication import PolicyPublication
 from hyper_rl.distillation.runtime import TeacherScorer
 from hyper_rl.reward_model.runtime import RewardScorer
-from hyper_rl.unified_execution.models.structure import capture_training_structure
-from hyper_rl.unified_execution.training.grouped_experts import bind_native_unpermute
-from hyper_rl.unified_execution.training.grouped_query_attention import bind_gqa_v4_backend
-from hyper_rl.unified_execution.batch_invariant import guard_training_numerics, initialize_batch_invariant, verify_batch_invariant
-from hyper_parallel.core.fully_shard.hsdp_utils import GroupInfo
-from hyper_parallel.trainer.config import normalize_distributed_setup_overrides
-from hyper_parallel.trainer.runtime.distributed import create_distributed_setup_from_config, initialize_distributed
+from hyper_rl.unified_execution.batch_invariant import (
+    guard_training_numerics,
+    initialize_batch_invariant,
+    verify_batch_invariant,
+)
 
 def _configure_batch_invariant_communication(config: Mapping[str, Any]) -> None:
     """Align HCCL options before Trainer and rollout process groups initialize."""
@@ -382,13 +383,19 @@ class _TrainerBuilder:
     def _install_unified_training(model, unified) -> None:
         """Attach shared attention and numerical-policy guards to a built role."""
         if unified.get("model_family") == "qwen3_moe":
+            from hyper_rl.unified_execution.training.grouped_experts import (  # pylint: disable=import-outside-toplevel
+                bind_native_unpermute,
+            )
             bind_native_unpermute(model)
         if unified["attention_backend"] == "flash_attention_npu_v4":
+            from hyper_rl.unified_execution.training.grouped_query_attention import (  # pylint: disable=import-outside-toplevel
+                bind_gqa_v4_backend,
+            )
             bind_gqa_v4_backend(model)
         if "batch_invariant" in unified:
             guard_training_numerics(model, unified["batch_invariant"])
 
-    def _build_actor_model(self, train_config: Mapping[str, Any], unified: dict[str, Any] | None) -> Any:
+    def _build_actor_model(self, train_config: Mapping[str, Any], unified: Optional[dict[str, Any]]) -> Any:
         """Build the trainable policy and capture its structure before binding the unified kernels."""
         actor_model = build_role_model(
             self.runtime_config,
@@ -399,6 +406,9 @@ class _TrainerBuilder:
             token_log_probs_chunk_size=train_config.get("token_log_probs_chunk_size", 512),
         )
         if unified is not None:
+            from hyper_rl.unified_execution.models.structure import (  # pylint: disable=import-outside-toplevel
+                capture_training_structure,
+            )
             unified["training_structure"] = capture_training_structure(actor_model, unified)
             self._install_unified_training(actor_model, unified)
         self._record_role_config("actor", self.runtime_config, self.distributed_setup)

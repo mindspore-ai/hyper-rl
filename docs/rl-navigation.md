@@ -29,7 +29,7 @@ Paths are relative to ``; `tests/ut/` is relative to the repository root.
 | 独立 PIK | `PikPlan` / `prepare_pik` / `pik_linear`；不自动替换模型 | `hyper_parallel/components/parallelism_invariant/row_parallel_linear/`；Level 3 BMM、Triton 固定树、HCCL 搬运 | `tests/ut/components/test_parallelism_invariant.py`、`tests/ut/unified_execution/test_model.py`、`tests/st/test_unified_execution.py`；详见 Unified Execution README |
 | Dense Qwen3 PIK | `examples/consistency/configs/qwen3_4b_rl.yaml`；两端共用 plan_overrides | `unified_execution/modules/row_parallel_linear.py`、`execution_plan.py`；HP 参数切分与 PIK 固定规约/SP 输出 | `tests/ut/unified_execution/test_model.py`、`examples/consistency/scripts/run_qwen3_moe_consistency_docker.sh`；详见 Unified Execution README |
 | Qwen3-MoE 普通行 PIK | `examples/consistency/configs/qwen3_moe_4l_rl.yaml` | 复用 `modules/grouped_query_attention.py` / `modules/row_parallel_linear.py`；仅 attention o_proj，专家内部无 PIK/ETP | `tests/ut/unified_execution/test_model.py`、`tests/st/test_unified_execution.py`、两步 RL 示例；详见 Unified Execution README |
-| 替换组合的梯度验收 | 同前向原生 VJP、局部参考与真实更新；CP 另有逐参数对照，PP/ETP 未接入 | `modules/row_parallel_linear.py` 保留非 SP 的原生 dY SUM；独立 PIK 合同不变 | `tests/st/test_unified_execution.py` |
+| 替换组合的梯度验收 | 同前向原生 VJP、局部参考与真实更新；CP 另有逐参数对照，PP/ETP 未接入 | `modules/row_parallel_linear.py` 保留非 SP 的原生 dY SUM；独立 PIK 合同不变 | `tests/st/_context_parallel_model.py` |
 | 共享 V4 attention | `consistency.attention_backend: flash_attention_npu_v4`；`native` 使用原生 eager Attention | `hyper_rl/unified_execution/modules/flash_attention_v4.py` 数值调用；`hyper_rl/unified_execution/training/grouped_query_attention.py` mask/梯度接入；`hyper_rl/unified_execution/vllm/attention/backend_v4.py` paged KV/图元数据 | `tests/ut/unified_execution/test_attention.py`、`tests/ut/unified_execution/test_attention_backend.py`、`tests/st/test_unified_execution.py` |
 
 Device-test entry points reside in `tests/st/`; allocate devices following the [system test instructions](../README.md#system-tests) before running them.
@@ -40,21 +40,16 @@ Unified execution, supported topologies and reproducible experiments are documen
 [MoE implementation](../docs/unified_execution_guide.md#moe-与专家并行).
 
 Training CP consistency is described in [Unified Execution](../docs/unified_execution_guide.md#训练-attention-与-cp).
-Its explicit recipe is [qwen3_moe_4l_cp_rl.yaml](../examples/consistency/configs/qwen3_moe_4l_cp_rl.yaml),
-and its CPU/device acceptance lives in
-[CP contracts](../tests/ut/unified_execution/test_attention.py) and
-[CP system tests](../tests/st/test_context_parallel.py).
+Its explicit recipe is [qwen3_moe_4l_cp_rl.yaml](../examples/consistency/configs/qwen3_moe_4l_cp_rl.yaml); see [CP contracts](../tests/ut/unified_execution/test_attention.py).
 
 Inference PCP is configured independently through `rollout.vllm.context_parallel_size`;
 see the [PCP contract](../docs/unified_execution_guide.md#推理-attention-与-pcp),
 [explicit recipe](../examples/consistency/configs/qwen3_moe_4l_cp_rl.yaml),
-[CPU contracts](../tests/ut/unified_execution/test_model.py) and
-[device tests](../tests/st/test_context_parallel.py).
+[CPU contracts](../tests/ut/unified_execution/test_model.py).
 
 HP EP groups are derived from the full DP×PCP×TP domain using `rollout.vllm.expert_parallel_size`;
 see the [cross-PCP EP recipe](../examples/consistency/configs/qwen3_moe_4l_cp_rl.yaml)
 and [domain and acceptance design](../docs/unified_execution_guide.md#专家域与权重所有权).
-The same PCP device launcher checks expert groups and every owned weight element over multiple publications.
 For the implemented role-specific EP paths, see the
 [MoE numerical and transport contract](../docs/unified_execution_guide.md#moe-与专家并行).
 
@@ -66,7 +61,5 @@ For the implemented role-specific EP paths, see the
   and GEMMs, then return unweighted expert slots to their source rows for ordered combination.
   [Graph registration](../hyper_rl/unified_execution/vllm/moe/grouped_experts.py) registers the shared EP backend and passes each layer’s published weights as graph inputs.
 - Checks include the [role contract](../tests/ut/unified_execution/test_unified_ep.py),
-  [row ownership and FP32 slot order](../tests/ut/unified_execution/test_unified_ep.py),
-  [device transport acceptance](../tests/st/test_unified_execution.py), and
-  [two-step publication loop](../tests/st/test_context_parallel.py).
+  [row ownership and FP32 slot order](../tests/ut/unified_execution/test_unified_ep.py).
 - Boundaries: [MoE execution contract](../docs/unified_execution_guide.md#数值契约).

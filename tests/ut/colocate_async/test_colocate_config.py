@@ -13,7 +13,6 @@
 # limitations under the License.
 # ============================================================================
 """Colocated recipe admission must not change existing execution modes."""
-from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
@@ -30,6 +29,7 @@ from hyper_rl.config.schema import ColocateAsyncConfig
 from hyper_rl.config.validate import validate_colocate_async_config, validate_config
 from hyper_rl.async_runtime.protocol import configuration_fingerprint
 from hyper_rl.trainer.colocate_async import ColocateAsyncTrainer
+from tests.support.repo_paths import repo_root
 from tests.ut.colocate_async.support import trainer_fixture
 
 
@@ -140,7 +140,7 @@ class TestColocateConfig(unittest.TestCase):
 
     def test_shipped_recipe_passes_role_configuration_validation(self):
         """Verify shipped recipe passes role configuration validation."""
-        root = Path(find_spec("hyper_rl").origin).parent.parent
+        root = repo_root(__file__)
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             (directory / "config.json").write_text(json.dumps({

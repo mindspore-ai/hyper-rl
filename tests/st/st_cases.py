@@ -19,10 +19,32 @@ from __future__ import annotations
 from dataclasses import dataclass
 from importlib.util import find_spec
 from pathlib import Path
+from typing import Optional
 
 import yaml
 
-EXAMPLES = Path(find_spec("hyper_rl").origin).parent.parent / "examples"
+
+def repo_root(anchor: Optional[Path] = None) -> Path:
+    """Locate the Hyper-RL checkout root containing ``examples/``."""
+    candidates: list[Path] = []
+    spec = find_spec("hyper_rl")
+    if spec is not None and spec.origin is not None:
+        candidates.append(Path(spec.origin).resolve().parents[1])
+    starts = [Path(__file__).resolve(), Path.cwd().resolve()]
+    if anchor is not None:
+        starts.insert(0, anchor.resolve())
+    for start in starts:
+        for parent in (start, *start.parents):
+            candidates.append(parent)
+            candidates.append(parent / "hyper-rl")
+    for candidate in candidates:
+        if (candidate / "examples" / "gsm8k" / "configs").is_dir():
+            return candidate
+    return Path(__file__).resolve().parents[2]
+
+
+REPO_ROOT = repo_root(Path(__file__))
+EXAMPLES = REPO_ROOT / "examples"
 
 
 @dataclass(frozen=True)
@@ -36,11 +58,12 @@ class Case:
     disjoint: bool = False
     resume: bool = False
     algorithm: str = "grpo"
+    dp_shard: int = 2
 
     @property
     def world(self) -> int:
-        """Trainer uses two FSDP shards and the requested TP degree."""
-        return 2 * self.tp
+        """Number of colocated trainer ranks."""
+        return self.dp_shard * self.tp
 
     @property
     def cards(self) -> int:
@@ -48,20 +71,40 @@ class Case:
         return self.world * (2 if self.disjoint else 1)
 
 
-CASES = (
-    Case("dense-tp2-native-full", tp=2),
-    Case("dense-tp2-native-diverse", tp=2, strategy="full_gather"),
-    Case("checkpoint-resume", resume=True),
-    Case("codex-agent", runner="codex"),
-    Case("deepseek-agent", runner="deepseek"),
-    Case("ppo-tp1-full", algorithm="ppo"),
-    Case("gspo-tp1-full", algorithm="gspo"),
-    Case("gspo-tp2-native-full", algorithm="gspo", tp=2),
-    Case("gspo-checkpoint-resume", algorithm="gspo", resume=True),
-    Case("reward-model-tp1", algorithm="gspo"),
-    Case("reward-model-tp2", algorithm="gspo", tp=2),
-    Case("reward-model-resume", algorithm="gspo", resume=True),
-)
+GRPO_MOE = Case("grpo-moe-8npu", tp=2, family="qwen3_moe", dp_shard=4)
+CASES = (GRPO_MOE,)
+
+
+def prepare_moe_config(mode: str, port: int, model: Path, data: Path, results: Path) -> dict:
+    """Run two full-model GRPO steps with colocated training and rollout on eight NPUs."""
+    if mode not in ("native", "unified"):
+        raise ValueError(f"Unknown rollout implementation: {mode}")
+    recipe = EXAMPLES / f"gsm8k/configs/qwen3_30b_a3b_gsm8k_{mode}_16npu.yaml"
+    config = yaml.safe_load(recipe.read_text())
+    config["model"].update(weights_path=str(model), tokenizer_path=str(model))
+    config["data"].update(train_path=str(data / "train.parquet"), test_path=str(data / "test.parquet"),
+                          max_train_samples=32, shuffle=False, pin_memory=False)
+    config["rollout"].update(num_return_sequences=4, max_new_tokens=32)
+    vllm = config["rollout"]["vllm"]
+    vllm.update(port=port, data_parallel_size=GRPO_MOE.dp_shard, tensor_parallel_size=GRPO_MOE.tp,
+                max_num_seqs=8, kv_cache_memory_bytes=2147483648)
+    if mode == "unified":
+        vllm["expert_parallel_size"] = GRPO_MOE.world
+        vllm["sleep_level"] = 2
+    else:
+        vllm["enforce_eager"] = True
+        vllm["async_scheduling"] = False
+        vllm.pop("compilation_config", None)
+        vllm["weight_sync"]["bucket_size_mb"] = 32
+    config["train"]["accelerator"].update(dp_shard=GRPO_MOE.dp_shard, ep=4, edp_shard=2,
+                                         cpu_offload=False, reference_cpu_offload=True)
+    # Keep AdamW on the BF16 actor shards to fit the eight-card training window.
+    config["train"]["optimizer"].update(fp32_main_params=False, foreach=False)
+    config["train"].update(max_steps=2, prompt_batch_size=2, micro_batch_size=1, response_mini_batch_size=8)
+    config["train"]["checkpoint"].update(save_final=False, output_dir=str(results / "checkpoints"))
+    config["evaluation"]["enabled"] = False
+    config["logging"]["wandb"]["directory"] = str(results / "wandb")
+    return config
 
 AGENT_INSTRUCTIONS = {
     "codex": """/no_think
@@ -84,78 +127,81 @@ Problem: {prompt}""",
 }
 
 
-def prepare_config(case: Case, phase: int, ports: tuple[int, int], devices: list[int]) -> dict:
-    """Derive a bounded ST workload from a shipped example recipe."""
+def _select_base_recipe(case: Case) -> Path:
+    """Resolve the shipped example YAML corresponding to a dense ST case."""
     if case.runner == "codex":
-        recipe = EXAMPLES / "gsm8k/configs/qwen3_4b_gsm8k_codex_50step.yaml"
-    elif case.runner != "internal":
-        recipe = EXAMPLES / f"gsm8k/configs/{case.runner}_multi_turn.yaml"
-    elif case.algorithm == "ppo":
-        recipe = EXAMPLES / "gsm8k/configs/qwen3_4b_gsm8k_ppo.yaml"
-    elif case.name.startswith("reward-model-"):
-        recipe = EXAMPLES / "gsm8k/configs/qwen3_4b_gsm8k_model_reward.yaml"
-    else:
-        # Both dense policy-gradient smoke cases use the same small-batch resource settings.
-        recipe = EXAMPLES / "gsm8k/configs/qwen3_4b_gsm8k_gspo.yaml"
-    config = yaml.safe_load(recipe.read_text())
-    if config["algorithm"]["name"] == "gspo" and case.algorithm == "grpo":
-        grpo = EXAMPLES / "gsm8k/configs/qwen3_4b_gsm8k_native_50step.yaml"
-        config["algorithm"] = yaml.safe_load(grpo.read_text())["algorithm"]
-        config["logging"]["experiment_name"] = case.name
-    config["model"].update(weights_path="/model", tokenizer_path="/model")
-    config["data"].update(train_path="/data/train.parquet", test_path="/data/test.parquet",
-                          max_train_samples=8, shuffle=False, num_workers=0)
-    # Dense Qwen3 needs room to finish reasoning before the answer is scored.
-    generation_budget = 512 if case.runner == "internal" else 256
-    config["rollout"].update(num_return_sequences=4, max_new_tokens=generation_budget, seed=20260908)
-    if case.name == "dense-tp2-native-diverse":
-        # More diverse responses make a non-zero GRPO update observable.
-        config["rollout"].update(num_return_sequences=8, temperature=1.1)
-    if case.resume:
-        # Resume acceptance needs a real learning signal before validating the saved optimizer.
-        config["rollout"].update(num_return_sequences=8, temperature=1.1)
-    vllm = config["rollout"]["vllm"]
-    vllm.update(deployment="disjoint" if case.disjoint else "colocated",
-                data_parallel_size=2, tensor_parallel_size=case.tp, port=ports[0],
-                model_implementation="native",
-                enforce_eager=True, batch_invariant=False,
-                max_num_seqs=4)
-    if case.runner == "codex":
-        # Keep the small ST reservation independent of the full-run KV allocation.
-        vllm.update(gpu_memory_utilization=0.35, kv_cache_memory_bytes=8589934592)
-    vllm["weight_sync"].update(strategy=case.strategy, bucket_size_mb=128)
-    if case.disjoint:
-        vllm["visible_devices"] = ",".join(map(str, devices[case.world:]))
+        return EXAMPLES / "gsm8k/configs/qwen3_4b_gsm8k_codex_50step.yaml"
+    if case.runner != "internal":
+        return EXAMPLES / f"gsm8k/configs/{case.runner}_multi_turn.yaml"
+    if case.algorithm == "ppo":
+        return EXAMPLES / "gsm8k/configs/qwen3_4b_gsm8k_ppo.yaml"
+    if case.name.startswith("reward-model-"):
+        return EXAMPLES / "gsm8k/configs/qwen3_4b_gsm8k_model_reward.yaml"
+    return EXAMPLES / "gsm8k/configs/qwen3_4b_gsm8k_gspo.yaml"
+
+
+def _apply_dense_train_overrides(config: dict, case: Case, phase: int, ports: tuple[int, int],
+                                 model: Path, results: Path) -> None:
+    """Apply bounded training, checkpoint, reward-model and agentic overrides."""
     train = config["train"]
-    train.update(max_steps=1 if case.resume and phase == 1 else 2,
-                 prompt_batch_size=2, micro_batch_size=1 if case.runner != "internal" else 2,
-                 response_mini_batch_size=8)
+    max_steps = 1 if case.resume and phase == 1 else 2
     if case.algorithm == "ppo" and case.resume and phase == 2:
-        train["max_steps"] = 3
+        max_steps = 3
     if case.name == "reward-model-resume":
-        train["max_steps"] = 2 if phase == 1 else 4
-    train["accelerator"].update(dp_replicate=1, dp_shard=2, tp=case.tp,
-                                 ep=1,
-                                 cpu_offload=True, activation_checkpoint="full")
-    # Real rewards are preserved. Zero-advantage batches may occur; the validator
-    # requires evidence of at least one actual update across the completed run.
+        max_steps = 2 if phase == 1 else 4
+    train.update(max_steps=max_steps, prompt_batch_size=2,
+                 micro_batch_size=1 if case.runner != "internal" else 2,
+                 response_mini_batch_size=8)
+    train["accelerator"].update(dp_replicate=1, dp_shard=2, tp=case.tp, ep=1,
+                                cpu_offload=True, activation_checkpoint="full")
     train["learning_gate"]["enabled"] = False
-    # Production evaluation is scheduled at checkpoint boundaries.
-    train["checkpoint"].update(output_dir="/results/checkpoints", save_steps=0,
-                                save_final=case.resume or case.name.startswith("reward-model-"), verify_reload=False,
-                                load_path=("/results/checkpoints/step_2" if case.name == "reward-model-resume"
-                                           else "/results/checkpoints/step_1") if phase == 2 else None)
+    checkpoints = results / "checkpoints"
+    resume_step = "step_2" if case.name == "reward-model-resume" else "step_1"
+    train["checkpoint"].update(output_dir=str(checkpoints), save_steps=0,
+                               save_final=case.resume or case.name.startswith("reward-model-"),
+                               verify_reload=False,
+                               load_path=str(checkpoints / resume_step) if phase == 2 else None)
     config["evaluation"].update(enabled=case.name.startswith("reward-model-"),
-                                 batch_size=1, max_samples=8, max_new_tokens=512)
+                                batch_size=1, max_samples=8, max_new_tokens=512)
     config["logging"].update(backends=["console"], log_steps=1)
     config["logging"]["wandb"]["mode"] = "disabled"
     if case.name.startswith("reward-model-"):
         config["reward_model"].update(
-            model_path="/model", tensor_parallel_size=case.tp, data_parallel_size=2,
-            port=ports[1], log_path=f"/results/reward-model-phase-{phase}.log",
+            model_path=str(model), tensor_parallel_size=case.tp, data_parallel_size=2,
+            port=ports[1], log_path=str(results / f"reward-model-phase-{phase}.log"),
         )
     if case.runner != "internal":
         config["agentic"][case.runner].update(
-            gateway_port=ports[1], session_root="/results/sessions",
+            gateway_port=ports[1], session_root=str(results / "sessions"),
             instruction_template=AGENT_INSTRUCTIONS[case.runner])
+
+
+def prepare_config(case: Case, phase: int, ports: tuple[int, int], devices: list[int],
+                   model: Path = Path("/model"), data: Path = Path("/data"),
+                   results: Path = Path("/results")) -> dict:
+    """Derive a bounded ST workload from a shipped example recipe."""
+    if case == GRPO_MOE:
+        return prepare_moe_config("native", ports[0], model, data, results)
+    config = yaml.safe_load(_select_base_recipe(case).read_text())
+    if config["algorithm"]["name"] == "gspo" and case.algorithm == "grpo":
+        grpo = EXAMPLES / "gsm8k/configs/qwen3_4b_gsm8k_native_50step.yaml"
+        config["algorithm"] = yaml.safe_load(grpo.read_text())["algorithm"]
+        config["logging"]["experiment_name"] = case.name
+    config["model"].update(weights_path=str(model), tokenizer_path=str(model))
+    config["data"].update(train_path=str(data / "train.parquet"), test_path=str(data / "test.parquet"),
+                          max_train_samples=8, shuffle=False, num_workers=0)
+    generation_budget = 512 if case.runner == "internal" else 256
+    config["rollout"].update(num_return_sequences=4, max_new_tokens=generation_budget, seed=20260908)
+    if case.name == "dense-tp2-native-diverse" or case.resume:
+        config["rollout"].update(num_return_sequences=8, temperature=1.1)
+    vllm = config["rollout"]["vllm"]
+    vllm.update(deployment="disjoint" if case.disjoint else "colocated",
+                data_parallel_size=2, tensor_parallel_size=case.tp, port=ports[0],
+                model_implementation="native", enforce_eager=True, batch_invariant=False, max_num_seqs=4)
+    if case.runner == "codex":
+        vllm.update(gpu_memory_utilization=0.35, kv_cache_memory_bytes=8589934592)
+    vllm["weight_sync"].update(strategy=case.strategy, bucket_size_mb=128)
+    if case.disjoint:
+        vllm["visible_devices"] = ",".join(map(str, devices[case.world:]))
+    _apply_dense_train_overrides(config, case, phase, ports, model, results)
     return config

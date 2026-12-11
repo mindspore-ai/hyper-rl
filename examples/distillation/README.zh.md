@@ -185,36 +185,17 @@ Checkpoint manifest 保存蒸馏配置、本地模型/tokenizer 元数据和全�
 CPU 路由与梯度测试不代替真实多教师、长程学习或完整 benchmark。只有一个真实 checkpoint 时
 可验收 OPD 和 MOPD 路由合同，不能宣称真实多教师效果已验证。
 
-真实 NPU 验收使用独立 ST 入口，资源未准备时会跳过，不能算作通过：
-
-```bash
-example_root=examples/distillation
-export RL_OPD_ST_CONFIG="$example_root/configs/qwen3_4b_opd.yaml"
-export RL_OPD_ST_NPROC=1
-ASCEND_RT_VISIBLE_DEVICES=0 HCCL_IF_BASE_PORT=62600 python -m pytest -vv -s \
-  tests/st/test_distillation_st.py
-```
-
-ST 要求至少两个真实更新、非零 gradient norm、教师监督 token 和正确的发布版本。
-多教师 ST 使用准备好的真实双教师配置，不能用单 checkpoint 的副本替代专家验证。
-ST 还检查更新前 rollout 与 Actor 的 log-probability 偏差：默认平均绝对偏差不超过 0.1，
-最大绝对偏差不超过 1.0。可通过 `RL_OPD_ST_MAX_MEAN_LOGPROB_DIFF` 和
-`RL_OPD_ST_MAX_LOGPROB_DIFF` 明确设置数值容差；改变容差须在验收记录中说明依据。
-两步 ST 验证训练链路与数值门槛，长期学习收益仍需独立 held-out 评估。
-
 ## 实现与测试定位
 
 - [教师客户端与路由][teacher]：`TeacherManager`、原始 token 对齐及服务身份。
 - [蒸馏目标][objective]：`compute_opd_loss`、纯 OPD 需求选择。
 - [Trainer][trainer]：`_score_teacher_rollout` 与 TP 请求所有权。
 - [CPU 合同与梯度测试][unit]：路由、mask、失败传播、算法组合及恢复身份。
-- [真实 ST][system]：显式资源入口及监督、梯度、发布断言。
 
 [teacher]: ../../hyper_rl/distillation/teacher.py
 [objective]: ../../hyper_rl/algorithm/distillation.py
 [trainer]: ../../hyper_rl/trainer/sync.py
 [unit]: ../../../../tests/ut/distillation/test_distillation.py
-[system]: ../../tests/st/test_distillation_st.py
 
 ## 更新前门禁与蒸馏监控
 
