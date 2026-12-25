@@ -119,7 +119,7 @@ Attention 使用 [V4 适配](../hyper_rl/unified_execution/modules/flash_attenti
 
 普通 AllReduce 的树可能随 TP 改变，因此 PIK 自己拥有最终规约；HP 的输出边界声明为
 已经完成规约的 Replicate，或 SP 的 Shard(1)，避免重复求和。
-非 SP 训练反向仍保留 HP 的下游梯度 SUM 语义。
+非 SP 训练反向由 HyperParallel 的 PIK 在 TP 组内对各 rank 的输出梯度贡献求和一次。SP 路径按序列轴收集梯度分片。HyperRL 直接使用投影结果。部署时需要包含上述反向逻辑的 HyperParallel 版本，旧版 wheel 缺少这次求和。
 
 统一 rollout 在 HP 替换产生的 `PikLinear` 上按组件选择优化，在 `G=TP=2`、strided 叶布局、默认 all-gather 配方下可使用两叶特例。稠密 4B 的这条路径覆盖 Attention 的 `o_proj` 和 MLP 的 `down_proj`。每个 rank 用本地 BF16 Linear 产生一个 BF16 叶值，全局树仅有一个加法节点，其最终 BF16 舍入可由这两个叶值的 BF16 SUM 实现。bias 加在规约后，SP 按原序列轴取回本地行。其他树形仍用显式固定树。训练和 Actor 重算保留原有梯度路径。[公共 PIK 推理入口](https://github.com/mindspore-ai/hyper-parallel/blob/cb2dabb516bcbbb8a46a6abf62f29cd1f0b3f08d/hyper_parallel/components/parallelism_invariant/row_parallel_linear/linear.py)
 Dense 模型覆盖 `o_proj` 和 MLP `down_proj`；当前 MoE 配方仅对 `o_proj` 使用 PIK，专家内部没有 ETP/PIK。

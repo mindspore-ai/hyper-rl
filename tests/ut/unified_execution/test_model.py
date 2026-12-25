@@ -32,7 +32,7 @@ from transformers.models.qwen3.modeling_qwen3 import Qwen3RotaryEmbedding
 
 from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_grouped_experts import EPGroupedExperts
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import GroupedExpertsConfig
-from hyper_parallel.components.parallelism_invariant.row_parallel_linear import PikPlan, pik_linear_inference
+from hyper_parallel.components.parallelism_invariant import row_parallel_linear as hp_pik
 from hyper_parallel.distributed.mesh import MeshContext
 from hyper_parallel.distributed.module_binding import bind_parallel_modules
 from hyper_rl.config.resolve import resolve_unified_execution_config
@@ -242,7 +242,7 @@ class TestPikModel(unittest.TestCase):
         with patch("hyper_parallel.models._transformers.auto_model._current_device",
                    return_value=torch.device("cpu")), \
                 patch("hyper_rl.unified_execution.vllm.parallel_context.dist.is_initialized", return_value=False), \
-                patch("hyper_rl.unified_execution.modules.row_parallel_linear.prepare_pik", side_effect=local_pik), \
+                patch.object(hp_pik, "prepare_pik", side_effect=local_pik), \
                 patch(worker + ".initialize_batch_invariant"), patch(worker + ".verify_batch_invariant"), \
                 patch(worker + ".install_paged_attention"):
             model = Qwen3RolloutModel(vllm_config=config)
@@ -250,8 +250,8 @@ class TestPikModel(unittest.TestCase):
         layer = model.model.layers[0]
         self.assertIs(layer.self_attn.project_qkv.__func__, project_qkv_with_fused_rope)
         self.assertIs(layer.self_attn.forward.__func__, type(layer.self_attn).forward)
-        self.assertIs(layer.self_attn.o_proj.compute_projection, pik_linear_inference)
-        self.assertIs(layer.mlp.down_proj.compute_projection, pik_linear_inference)
+        self.assertIs(layer.self_attn.o_proj.compute_projection, hp_pik.pik_linear_inference)
+        self.assertIs(layer.mlp.down_proj.compute_projection, hp_pik.pik_linear_inference)
 
     def test_hp_binds_cp_and_preserves_pik_output(self) -> None:
         """The shipped plan uses native CP ownership and consumes each PIK result once."""
@@ -266,7 +266,7 @@ class TestPikModel(unittest.TestCase):
                 model = Qwen3ForCausalLM(config)
                 layer = model.model.layers[0]
                 mesh = MeshContext(device_mesh=topology, tp_size=2, cp_size=2, sequence_parallel=sp)
-                with patch("hyper_rl.unified_execution.modules.row_parallel_linear.prepare_pik") as prepare:
+                with patch.object(hp_pik, "prepare_pik") as prepare:
                     layer.self_attn = build_grouped_query_attention(
                         module=layer.self_attn, module_fqn=path, num_leaves=2,
                         context={"tp": True, "cp": True, "mesh": mesh, "sequence_parallel": sp})
@@ -280,6 +280,7 @@ class TestPikModel(unittest.TestCase):
                 self.assertEqual(boundary.out_src["output"]["tp"].is_shard(), sp)
                 self.assertNotIn(path + ".o_proj", plan.modules)
                 self.assertIs(layer.self_attn.o_proj.forward.__func__, PikLinear.forward)
+                self.assertIs(layer.self_attn.o_proj.compute_projection, hp_pik.pik_linear)
                 bind_parallel_modules(model, plan, mesh)
                 self.assertEqual(layer.self_attn.cp_context.size, 2)
 
@@ -308,8 +309,9 @@ class TestPikModel(unittest.TestCase):
         original = torch.nn.Linear(8, 4)
         parameter = original.weight
         context = SimpleNamespace(world_size=1, sequence_parallel=False, group=None)
-        with patch("hyper_rl.unified_execution.modules.row_parallel_linear.prepare_pik", return_value=context) as prepare:
+        with patch.object(hp_pik, "prepare_pik", return_value=context) as prepare:
             module = build_pik_linear(module=original, module_fqn="mlp.down_proj", context={})
+        self.assertIs(module.compute_projection, hp_pik.pik_linear)
         self.assertIs(prepare.call_args.kwargs["group"], None)
         self.assertEqual(prepare.call_args.kwargs["policy"], {"fill_uninitialized_memory": False})
         x = torch.randn(2, 3, 8, requires_grad=True)

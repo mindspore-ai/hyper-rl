@@ -20,34 +20,16 @@ from collections.abc import Mapping
 from typing import Any
 
 import torch
-import torch.distributed as dist
 from torch import nn
 
-from hyper_parallel.components.parallelism_invariant.row_parallel_linear import PikContext, PikPlan, pik_linear, prepare_pik
+from hyper_parallel.components.parallelism_invariant import row_parallel_linear as hp_pik
 from hyper_parallel.models.replacement import module_replacement
-
-
-class _SumReplicatedOutputGradient(torch.autograd.Function):
-    """Restore HP's non-SP row-output gradient SUM at the model boundary."""
-
-    @staticmethod
-    def forward(ctx: Any, output: torch.Tensor, group: Any) -> torch.Tensor:
-        """Keep the PIK forward value and its already-reduced output layout."""
-        ctx.group = group
-        return output
-
-    @staticmethod
-    def backward(ctx: Any, gradient: torch.Tensor) -> tuple:
-        """Combine rank-local downstream contributions without changing dtype."""
-        result = gradient.contiguous().clone()
-        dist.all_reduce(result, group=ctx.group)
-        return result, None
 
 
 class PikLinear(nn.Linear):
     """Row-parallel linear with its numeric plan and TP group fixed at construction."""
 
-    def __init__(self, module: nn.Linear, context: PikContext) -> None:
+    def __init__(self, module: nn.Linear, context: hp_pik.PikContext) -> None:
         """Reuse the original parameters; HP shards their storage after replacement."""
         # Linear.__init__ would allocate and initialize replacement Parameters.
         nn.Module.__init__(self)  # pylint: disable=non-parent-init-called
@@ -55,17 +37,13 @@ class PikLinear(nn.Linear):
         self.register_parameter("weight", module.weight)
         self.register_parameter("bias", module.bias)
         self.pik_context = context
-        self.compute_projection = pik_linear
+        self.compute_projection = hp_pik.pik_linear
         self.train(module.training)
 
     # HP recipes bind nn.Linear's public input keyword.
     def forward(self, input: torch.Tensor) -> torch.Tensor:  # pylint: disable=redefined-builtin
-        """Read current HP-owned parameters, including freshly unsharded weights."""
-        output = self.compute_projection(input, self.weight, self.bias, context=self.pik_context)
-        if (torch.is_grad_enabled() and self.pik_context.world_size > 1
-                and not self.pik_context.sequence_parallel):
-            output = _SumReplicatedOutputGradient.apply(output, self.pik_context.group)
-        return output
+        """Return the HP result unchanged so PIK alone reduces replicated output gradients."""
+        return self.compute_projection(input, self.weight, self.bias, context=self.pik_context)
 
 
 @module_replacement
@@ -78,8 +56,8 @@ def build_pik_linear(*, module: nn.Module, module_fqn: str, context: Mapping[str
     if context.get("pp"):
         raise ValueError("Qwen3 PIK PP integration is not yet validated")
     tp_group = context["mesh"].device_mesh["tp"].get_group() if context.get("tp") else None
-    pik_context = prepare_pik(
-        module.in_features, module.out_features, plan=PikPlan(num_leaves, leaf_layout),
+    pik_context = hp_pik.prepare_pik(
+        module.in_features, module.out_features, plan=hp_pik.PikPlan(num_leaves, leaf_layout),
         group=tp_group, sequence_parallel=tp_group is not None and bool(context.get("sequence_parallel")),
         sequence_dim=1, policy={"fill_uninitialized_memory": fill_uninitialized_memory},
     )
