@@ -29,6 +29,7 @@ from hyper_parallel.trainer.runtime.distributed import create_distributed_setup_
 from hyper_rl.workers.targets import TargetPreparer
 from hyper_rl.workers.engine.residency import TrainingResidency
 from hyper_rl.agentic.codex import CodexRuntime
+from hyper_rl.agentic.core.program_adapter import ProgramRuntime
 from hyper_rl.agentic.ds_harness import DeepSeekRuntime
 from hyper_rl.algorithm.distillation import compose_training_algorithm
 from hyper_rl.algorithm.loss import build_algorithm
@@ -51,7 +52,10 @@ from hyper_rl.workers.actor import Actor
 from hyper_rl.workers.critic import Critic
 from hyper_rl.workers.adapters.router_adapter import install_router_replay
 from hyper_rl.rollout.registry import build_rollout_engine
-from hyper_rl.rollout.manager import CodexRolloutManager, DeepSeekRolloutManager, RolloutManager
+from hyper_rl.rollout.mixed import build_mixed_manager
+from hyper_rl.rollout.manager import (
+    CodexRolloutManager, DeepSeekRolloutManager, ProgramRolloutManager, RolloutManager,
+)
 from hyper_rl.utils.monitoring.tracker import TrainingTracker
 from hyper_rl.utils.monitoring.config import sanitize_config
 from hyper_rl.trainer.state import RLTrainerState
@@ -536,10 +540,15 @@ class _TrainerBuilder:
             "eos_token_id": internal["eos_token_id"],
             **generation,
         }
+        if "mixed_config" in internal:
+            return build_mixed_manager(self.codex_runtime, internal["mixed_config"], common)
         if self.codex_runtime is not None:
             return CodexRolloutManager(runtime=self.codex_runtime, **common)
         if self.deepseek_runtime is not None:
             return DeepSeekRolloutManager(runtime=self.deepseek_runtime, **common)
+        if "program_config" in internal:
+            runtime = ProgramRuntime(self.rollout_engine, internal["program_config"])
+            return ProgramRolloutManager(runtime=runtime, **common)
         return RolloutManager(**generation, **internal)
 
     def _build_rollout_runtime(self) -> None:
@@ -595,13 +604,17 @@ class _TrainerBuilder:
             generation_kwargs["collect_router_trace"] = True
         self.codex_runtime: Optional[CodexRuntime] = None
         self.deepseek_runtime: Optional[DeepSeekRuntime] = None
-        if runner_name == "codex":
+        if runner_name in {"codex", "mixed"}:
+            if runner_name == "mixed":
+                manager_kwargs["mixed_config"] = agentic_config
             codex_config = {
                 **required_mapping(agentic_config, "codex"),
                 "max_turns": int(agentic_config["max_turns"]),
                 "max_episode_tokens": agentic_config.get("max_episode_tokens"),
             }
             self.codex_runtime = CodexRuntime(self.rollout_engine, codex_config)
+        elif runner_name == "program":
+            manager_kwargs["program_config"] = agentic_config
         elif runner_name == "deepseek":
             deepseek_config = {
                 **required_mapping(agentic_config, "deepseek"),

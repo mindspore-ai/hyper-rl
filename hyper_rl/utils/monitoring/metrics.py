@@ -555,6 +555,7 @@ def _rollout_samples(
                    if isinstance(batch["ground_truths"][batch_row], str) else {}),
                 "extracted_answer": trajectory.metadata.get("extracted_answer"),
                 "reward": float(rewards[index]),
+                **({"source": trajectory.metadata["source"]} if "source" in trajectory.metadata else {}),
                 "reward_components": dict(trajectory.reward_components),
                 "terminal_reason": rollout.trajectories[rows[-1]].terminal_reason,
                 "status": trajectory.metadata.get("status"),
@@ -601,7 +602,18 @@ def _local_rollout_record(
     rewards = [all_rewards[rows[0]] for rows in episodes]
     trajectories = [rollout.trajectories[rows[0]] for rows in episodes]
     component_sums, status_counts, group_rewards = _episode_reward_details(trajectories, rewards)
+    source_stats = {}
+    if metadata.get("runner") == "mixed":
+        for row, reward, length, calls in zip(trajectories, rewards, response_lengths, episodes):
+            stats = source_stats.setdefault(
+                row.metadata["source"], {"episodes": 0, "tokens": 0, "calls": 0, "sum": 0.0},
+            )
+            stats["episodes"] += 1
+            stats["tokens"] += length
+            stats["calls"] += len(calls)
+            stats["sum"] += reward
     return {
+        "source_stats": source_stats,
         "component_sums": component_sums,
         "status_counts": status_counts,
         "success_sum": sum(
@@ -669,6 +681,18 @@ def _add_scoring_metrics(metrics, records, reward_count):
         metrics["reward/retry_count"] = float(sum(record["reward_retry_count"] for record in records))
 
 
+def _source_metrics(records: list[dict[str, Any]]) -> dict[str, float]:
+    """Merge source totals from request owners before dividing by episode counts."""
+    metrics = {}
+    for source in {name for record in records for name in record.get("source_stats", {})}:
+        parts = [record["source_stats"][source] for record in records if source in record.get("source_stats", {})]
+        episodes = sum(part["episodes"] for part in parts)
+        metrics[f"reward/{source}/mean"] = sum(part["sum"] for part in parts) / episodes
+        for field in ("episodes", "tokens", "calls"):
+            metrics[f"rollout/{source}/{field}"] = float(sum(part[field] for part in parts))
+    return metrics
+
+
 def _rollout_metrics(records: list[dict[str, Any]]) -> dict[str, float]:
     """Merge rollout reward, response-length, and throughput statistics."""
     reward_sum = sum(record["reward_sum"] for record in records)
@@ -693,6 +717,7 @@ def _rollout_metrics(records: list[dict[str, Any]]) -> dict[str, float]:
     metrics = {
         **_reward_component_metrics(records, reward_count),
         **_status_metrics(records),
+        **_source_metrics(records),
         "reward/mean": reward_mean,
         "reward/std": math.sqrt(reward_variance),
         "reward/min": min(record["reward_min"] for record in records),

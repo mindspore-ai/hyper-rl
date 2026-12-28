@@ -11,7 +11,7 @@ Agentic 决定模型如何与任务环境交互；Hyper-RL 决定这些交互数
 
 ![Agentic RL 与 Hyper-RL 的交互架构](images/agentic_rl_architecture.svg)
 
-三种 runner 共享 `PromptRecord → Trajectory → ExperienceBatch` 训练契约，由同一个 `SyncTrainer` 编排。
+五种 runner 共享 `PromptRecord → Trajectory → ExperienceBatch` 训练契约，由同一个 `SyncTrainer` 编排。
 一个 episode 可以包含多条逐调用 `Trajectory`；episode 是奖励单位，训练行保留各次真实生成上下文。
 
 ## 职责边界
@@ -25,18 +25,67 @@ Agentic 决定模型如何与任务环境交互；Hyper-RL 决定这些交互数
 同步模式由 `hyper_rl/trainer/sync.py` 中的 `SyncTrainer` 编排。`hyper_rl/trainer/build.py` 创建 rollout engine，并根据 `agentic.runner`
 选择对应的 rollout manager。Agentic 不绕过 Trainer，也不直接更新模型参数。
 
-## 三种执行路径
+## 五种执行路径
 
 | `agentic.runner` | 实际入口 | episode 控制者 | 适用方式 |
 | --- | --- | --- | --- |
 | `internal`（默认） | `RolloutManager` → `AgentRunner` | Hyper-RL 内部循环 | 自定义环境、协议和 Python 工具 |
 | `codex` | `CodexRolloutManager` → `ProgramAgentRunner` | Codex CLI program | Codex Responses 协议、shell 或 MCP 工具 |
 | `deepseek` | `DeepSeekRolloutManager` → `ProgramAgentRunner` | DeepSeek Harness program | DeepSeek Chat 协议和 Harness 工具 |
+| `program` | `ProgramRolloutManager` → `ProgramAgentRunner` | Python `run(ctx)` | 自定义分支、格式校验与重试 |
+| `mixed` | `MixedRolloutManager` | Program + Codex | 同一步分来源采样 |
 
-配置校验只接受以上三个值。当前不能在 YAML 中填写任意第四种 runner。`ProgramAgentRunner` 虽然是公开的 Python
-接口，但把新的外部 harness 接入 `SyncTrainer` 仍需要增加对应的 runtime、factory、manager 和配置校验。
 DeepSeek 的实现目录是 `hyper_rl/agentic/ds_harness/`，YAML 中的 runner 值和子配置键仍分别是 `deepseek` 与
 `agentic.deepseek`。
+
+### 可编程白盒
+
+在可信 Python 模块中定义 `async def run(ctx)` 和同步的 `grade(prompt, artifact)`。
+每个候选获得独立的 `ctx.messages`。程序自行维护历史，逐次调用 `await ctx.generate(messages)` 获取文本。
+[示例](../examples/gsm8k/program.py) 仅在答案格式无法解析时重试一次，评分函数只检查最终答案。
+运行时保留每次调用实际使用的输入、动作和采样概率。GRPO 按候选计算优势，再映射到各次调用的动作位置。
+
+先按 [GSM8K 指南](../examples/gsm8k/README.zh.md) 准备八卡环境、模型、数据和新的输出目录。
+以下命令整体替换 `agentic`，为第二次生成和对话模板预留空间。
+
+```bash
+bash examples/gsm8k/scripts/run_qwen3_4b_8npu.sh native \
+  '--agentic={runner: program, module_path: examples.gsm8k.program, max_turns: 2}' \
+  --rollout.collect_log_probs=true --rollout.max_new_tokens=384 \
+  --evaluation.max_new_tokens=384 --train.max_steps=1
+```
+
+首版支持同步稠密 Qwen3、vLLM 原始对数概率和 GRPO，每题至少两个训练候选。
+`agentic.max_turns` 限制每个候选的模型调用次数。`agentic.max_episode_tokens` 按单条调用的输入加输出校验。
+`agentic.max_concurrent_episodes_per_rank` 默认为 8，`agentic.request_timeout` 为 HTTP 超时秒数，默认 600。
+未生成、请求失败、证据不完整、评分非有限值或策略版本变化时整组失败。程序在训练进程内运行，只加载可信代码。
+
+### 黑白盒同步混采
+
+复制 [GSM8K Codex 配方](../examples/gsm8k/configs/qwen3_4b_gsm8k_codex_50step.yaml)，在原有字段上合并以下设置。
+保留 Codex 的网关、工具、评分器和 vLLM 参数。先在隔离的八卡环境中验证一个训练步。
+
+```yaml
+agentic:
+  runner: mixed
+  module_path: examples.gsm8k.program
+  program_samples: 4
+  evaluation_source: program
+  codex:
+    overlap_preparation: false
+rollout:
+  num_return_sequences: 8
+train:
+  max_steps: 1
+```
+
+每题总共 8 个候选，前 4 个运行 Python 程序，后 4 个运行 Codex。两路各需至少 2 个候选。
+训练按固定顺序采集，两路共用同一同步稠密 Qwen3 策略。单样本评测默认走 `program`，也可选择 `codex`。
+任一路调用失败、组不完整或版本变化均拒收整批。两路保留原始题目 ID，按来源分别计算 GRPO 优势，
+合并原始轨迹后统一补齐。损失沿用 `token-mean`，长轨迹可能贡献更多梯度。候选比例只控制采样数量。
+
+按来源查看 `reward/{source}/mean` 和 `rollout/{source}/{episodes,calls,tokens}`。
+多次调用只算一个候选。比较奖励时应使用一致的任务评分标准，示例两路共用 GSM8K 判分规则。
 
 ### Internal：框架内多轮交互
 
@@ -319,7 +368,7 @@ Codex 和 DeepSeek 除各自子配置外，还必须满足以下共享约束：
 | --- | --- |
 | 配置与 runner 约束 | `hyper_rl/config/validate.py` |
 | 同步训练编排入口 | `hyper_rl/trainer/sync.py` |
-| 三种 rollout manager | `hyper_rl/rollout/manager.py` |
+| 四种 rollout manager | `hyper_rl/rollout/manager.py` |
 | Internal episode 循环 | `hyper_rl/agentic/core/trajectory_runner.py`、`session.py` |
 | 外部 program 数据面 | `hyper_rl/agentic/core/program_runner.py` |
 | 环境与工具组合 | `hyper_rl/agentic/envs/environment.py`、`hyper_rl/agentic/tools/` |

@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 from typing import Any, Mapping, Optional
 import torch
+from hyper_rl.agentic.core.program_adapter import load_program
 from hyper_rl.agentic.core.types import InteractionMode
 from hyper_rl.agentic.envs.environment import ENVIRONMENTS, load_agentic_module
 from hyper_rl.algorithm.loss import RLAlgorithm
@@ -98,7 +99,7 @@ def _validate_training_sizes(
         )
     mini_batch_size = int(train["response_mini_batch_size"])
     local_responses = int(train.get("prompt_batch_size", 1)) * num_responses
-    if agentic is not None and agentic.get("runner") in {"codex", "deepseek"}:
+    if agentic is not None and agentic.get("runner") in {"codex", "deepseek", "program", "mixed"}:
         local_responses *= int(agentic.get("max_turns", 1))
     if mini_batch_size > local_responses:
         raise ValueError(
@@ -506,10 +507,22 @@ def _validate_vllm(
 def _validate_agentic(agentic: Mapping[str, Any]) -> None:
     """Validate the selected agent environment and turn limits."""
     runner = agentic.get("runner", "internal")
-    if runner not in {"internal", "codex", "deepseek"}:
-        raise ValueError("agentic.runner must be 'internal', 'codex', or 'deepseek'")
+    if runner not in {"internal", "codex", "deepseek", "program", "mixed"}:
+        raise ValueError("agentic.runner must be 'internal', 'codex', 'deepseek', 'program', or 'mixed'")
     module_path = agentic.get("module_path")
-    if module_path is not None:
+    if runner in {"program", "mixed"}:
+        if "program" in agentic or "deepseek" in agentic or (runner == "program" and "codex" in agentic):
+            raise ValueError("Program uses agentic.module_path and top-level agentic settings only")
+        if not module_path:
+            raise ValueError("Program requires agentic.module_path")
+        load_program(module_path)
+        _positive_integer(agentic, "max_turns", "agentic")
+        for key in ("max_concurrent_episodes_per_rank", "request_timeout"):
+            if key in agentic:
+                _positive_integer(agentic, key, "agentic")
+        if agentic.get("max_episode_tokens") is not None:
+            _positive_integer(agentic, "max_episode_tokens", "agentic")
+    elif module_path is not None:
         load_agentic_module(module_path)
     environment_name = agentic.get("environment")
     if runner == "internal" and environment_name not in ENVIRONMENTS.names:
@@ -534,8 +547,13 @@ def _validate_agentic(agentic: Mapping[str, Any]) -> None:
         raise ValueError("agentic.max_episode_tokens must be positive when configured")
     if not isinstance(agentic.get("apply_chat_template", False), bool):
         raise ValueError("agentic.apply_chat_template must be a boolean")
-    if runner == "codex":
+    if runner in {"codex", "mixed"}:
         _validate_codex_agentic(agentic)
+    if runner == "mixed":
+        if agentic["codex"].get("overlap_preparation", False):
+            raise ValueError("Mixed rollout requires agentic.codex.overlap_preparation=false")
+        if agentic.get("evaluation_source", "program") not in ("program", "codex"):
+            raise ValueError("agentic.evaluation_source must be program or codex")
     if runner == "deepseek":
         _validate_deepseek_agentic(agentic)
 
@@ -696,6 +714,17 @@ def validate_rollout_and_agentic(
         raise ValueError("rollout.seed must be non-negative or null")
     _validate_agentic(agentic)
     runner = str(agentic.get("runner", "internal"))
+    if runner in {"program", "mixed"}:
+        if engine_name != "vllm" or model_registration.family != "qwen3":
+            raise ValueError("Program currently requires rollout.engine=vllm and dense Qwen3")
+        if required_mapping(rollout, "vllm").get("logprobs_mode") != "raw_logprobs":
+            raise ValueError("Program requires rollout.vllm.logprobs_mode=raw_logprobs")
+    if runner == "mixed":
+        total = _positive_integer(rollout, "num_return_sequences", "rollout")
+        white = _positive_integer(agentic, "program_samples", "agentic")
+        if min(white, total - white) < 2:
+            raise ValueError("Mixed GRPO requires at least two candidates per source")
+        runner = "codex"
     if runner in {"codex", "deepseek"}:
         _validate_external_agentic_rollout(
             runner, engine_name, rollout, agentic, model_family=model_registration.family,
@@ -901,8 +930,8 @@ def validate_config(config: Mapping[str, Any], algorithm: RLAlgorithm) -> None:
     validate_chat_template_kwargs(data.get("chat_template_kwargs"))
     rollout = required_mapping(config, "rollout")
     agentic = required_mapping(config, "agentic")
-    if agentic.get("runner") in {"codex", "deepseek"} and algorithm.name != "grpo":
-        name = {"codex": "Codex", "deepseek": "DeepSeek"}[agentic["runner"]]
+    if agentic.get("runner") in {"codex", "deepseek", "program", "mixed"} and algorithm.name != "grpo":
+        name = {"codex": "Codex", "deepseek": "DeepSeek", "program": "Program", "mixed": "Mixed"}[agentic["runner"]]
         raise ValueError(f"Segmented {name} agent trajectories currently require GRPO")
     evaluation = required_mapping(config, "evaluation")
     train = required_mapping(config, "train")
