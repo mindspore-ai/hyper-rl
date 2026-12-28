@@ -217,6 +217,17 @@ class GSM8KSingleTurnEnvironment(_GSM8KRewardScorer):
 class GSM8KMultiTurnEnvironment(_GSM8KRewardScorer, ToolEnvironment):
     """Expose calculator feedback before scoring the final answer."""
 
+    snapshot_version = "gsm8k-calculator-v1"
+
+    async def snapshot(self) -> bytes:
+        """The default calculator has no persistent state between completed calls."""
+        return b""
+
+    async def restore(self, state: bytes) -> None:
+        """A fresh calculator needs no replay of previously completed arithmetic."""
+        if state != b"":
+            raise ValueError("Unexpected calculator snapshot payload")
+
     async def reset(self, context: EpisodeContext) -> Observation:
         """Render multi-turn instructions and the original question."""
         self._validate_episode(context)

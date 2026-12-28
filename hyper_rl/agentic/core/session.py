@@ -14,8 +14,11 @@
 # ============================================================================
 """Stateful token-first agent episode consumed by the batched runner."""
 
+from copy import deepcopy
+from dataclasses import dataclass, replace
 import inspect
-from typing import Any, Optional
+from typing import Any, Optional, cast
+from weakref import ReferenceType, ref
 
 import torch
 
@@ -30,11 +33,51 @@ from hyper_rl.agentic.core.types import (
     Transition,
     TurnContext,
 )
-from hyper_rl.agentic.envs.environment import Environment
+from hyper_rl.agentic.envs.environment import Environment, EnvironmentBuilder, SnapshotEnvironment
 from hyper_rl.data.contracts import PromptRecord, RouterTrace, Trajectory, Turn, resize_router_trace
 
 _TOOL_COUNTER_NAMES = ("tool_call_count", "tool_success_count", "tool_error_count")
 _RESERVED_TRANSITION_INFO = frozenset(("reward_components", *_TOOL_COUNTER_NAMES))
+
+
+@dataclass(frozen=True)
+class SessionSnapshot:
+    """In-process checkpoint of one owner session at a model decision boundary."""
+
+    context: EpisodeContext
+    trajectory: Trajectory
+    results: tuple[Transition, ...]
+    max_observation_tokens: Optional[int]
+    max_episode_tokens: Optional[int]
+    environment_type: type
+    environment_version: str
+    environment_state: bytes
+    owner: ReferenceType["AgentSession"]
+
+
+def _copy_context(context: EpisodeContext) -> EpisodeContext:
+    """Copy task data and isolate mutable encoder history without copying the inference engine."""
+    encoder = context.observation_encoder
+    clone = getattr(encoder, "clone_for_snapshot", None)
+    if callable(clone):
+        encoder = clone()
+        if encoder is context.observation_encoder:
+            raise ValueError("Stateful encoders must return an independent copy")
+    elif encoder is not None and (hasattr(encoder, "record_action")
+                                  or not (inspect.isfunction(encoder) or inspect.ismethod(encoder))):
+        raise TypeError("Stateful encoders must implement clone_for_snapshot()")
+    return replace(context, prompt=deepcopy(context.prompt), settings=deepcopy(context.settings),
+                   observation_encoder=encoder)
+
+
+def _snapshot_environment(environment: Optional[Environment]) -> SnapshotEnvironment:
+    """Require an explicit schema identifier and both asynchronous hooks."""
+    version = getattr(environment, "snapshot_version", None)
+    if (not isinstance(version, str) or not version.strip()
+            or not all(inspect.iscoroutinefunction(getattr(environment, name, None))
+                       for name in ("snapshot", "restore"))):
+        raise TypeError("Environment must declare snapshot_version and async snapshot/restore")
+    return cast(SnapshotEnvironment, environment)
 
 
 class AgentSession:
@@ -120,11 +163,14 @@ class AgentSession:
         self.action_contents: list[str] = []
         self._started = False
         self._closed = False
+        self._at_boundary = False
+        self._snapshotting = False
+        self._replayed = False
 
     @property
     def active(self) -> bool:
         """Return whether the episode can accept another action."""
-        return self._started and not self.done and not self.truncated
+        return self._started and not self._closed and not self.done and not self.truncated
 
     @property
     def token_ids(self) -> Any:
@@ -162,7 +208,10 @@ class AgentSession:
         """Reset the owned environment or replay its synchronized initial observation."""
         if self._started:
             raise RuntimeError("AgentSession.start() may be called only once")
+        if self._closed:
+            raise RuntimeError("Cannot start a closed AgentSession")
         self._started = True
+        self._replayed = observation is not None
         if observation is None:
             if self.environment is None:
                 raise RuntimeError("Replica session requires an owner observation")
@@ -170,6 +219,7 @@ class AgentSession:
         if observation.token_ids.numel() == 0:
             raise ValueError("The initial environment observation must not be empty")
         self._append_observation(observation, initial=True)
+        self._at_boundary = True
         return observation
 
     def _prepare_observation_tokens(self, observation: Observation, initial: bool) -> Any:
@@ -375,7 +425,11 @@ class AgentSession:
             raise RuntimeError("Cannot apply an action to an inactive AgentSession")
         if self.turn_count >= self.max_turns:
             raise RuntimeError("AgentSession cannot exceed its configured max_turns")
+        if self._closed or self._snapshotting or not self._at_boundary:
+            raise RuntimeError("AgentSession is closed or not at a decision boundary")
         context = self.turn_context
+        self._at_boundary = False
+        self._replayed |= transition is not None
         self._append_action(action)
         # Environment.step is the round boundary: it turns the latest inference
         # output into reward, terminal state, and possibly the next model input.
@@ -396,7 +450,83 @@ class AgentSession:
             terminal=self.done or self.truncated,
         )
         self._update_terminal_reason()
+        self._at_boundary = True
         return transition
+
+    async def snapshot(self) -> SessionSnapshot:
+        """Capture a nonterminal owner session without replaying model or tool calls."""
+        if (not self.active or self._closed or self._snapshotting or not self._at_boundary
+                or self._replayed or self.environment is None or self.turn_count >= self.max_turns
+                or (self.remaining_token_budget is not None and self.remaining_token_budget <= 0)):
+            raise RuntimeError("Snapshot requires an active owner at a decision boundary")
+        if self._worker_policy_version not in (None, self.policy_version):
+            raise ValueError("Snapshot worker policy version mismatch")
+        environment = _snapshot_environment(self.environment)
+        version = environment.snapshot_version
+        self._snapshotting = True
+        try:
+            state = await environment.snapshot()
+            if not isinstance(state, bytes):
+                raise TypeError("Environment snapshot must return bytes")
+            return SessionSnapshot(
+                _copy_context(self.episode_context), deepcopy(self.build()), deepcopy(tuple(self.turn_results)),
+                self.max_observation_tokens, self.max_episode_tokens, type(environment), version, state, ref(self),
+            )
+        finally:
+            self._snapshotting = False
+
+    @classmethod
+    async def from_snapshot(
+        cls, snapshot: SessionSnapshot, builder: EnvironmentBuilder, *, policy_version: int,
+    ) -> "AgentSession":
+        """Restore the original candidate on a fresh owner at the same policy version."""
+        context = _copy_context(snapshot.context)
+        row = deepcopy(snapshot.trajectory)
+        if (policy_version != context.policy_version or row.policy_version != policy_version
+                or row.prompt_id != context.prompt_id or row.metadata["sample_index"] != context.sample_index):
+            raise ValueError("Snapshot prompt, candidate or policy version mismatch")
+        fresh = builder(context)
+        owner = snapshot.owner()
+        if owner is not None and fresh is owner.environment:
+            raise ValueError("Snapshot restore requires a fresh environment")
+        try:
+            environment = _snapshot_environment(fresh)
+            if (type(environment) is not snapshot.environment_type
+                    or environment.snapshot_version != snapshot.environment_version):
+                raise ValueError("Snapshot environment type or schema mismatch")
+            session = cls(context.prompt, environment, policy_version, context.sample_index, context.max_turns,
+                          snapshot.max_observation_tokens, snapshot.max_episode_tokens, episode_context=context)
+            await environment.restore(snapshot.environment_state)
+            session._restore_prefix(row, deepcopy(snapshot.results))
+            return session
+        except BaseException:
+            await fresh.close()
+            raise
+
+    def _restore_prefix(self, row: Trajectory, results: tuple[Transition, ...]) -> None:
+        """Restore exact sampled tensors, including the next-token probability offset."""
+        self._token_parts = [row.token_ids]
+        self._token_count = row.token_ids.numel()
+        self._action_mask_parts = [row.action_mask]
+        scores = row.token_ids.new_zeros(row.token_ids.shape, dtype=torch.float32)
+        if row.rollout_log_probs is not None:
+            scores[1:] = row.rollout_log_probs
+        self._log_prob_parts = [scores]
+        self._collecting_log_probs = None if not results else row.rollout_log_probs is not None
+        self._worker_policy_version = row.worker_policy_version
+        self._router_trace = row.router_trace
+        self.turns = list(row.turns)
+        self.action_contents = [turn.content for turn in row.turns if turn.trainable]
+        self.turn_results = list(results)
+        self.reward = row.reward
+        self.reward_components = row.reward_components
+        self.metadata = dict(row.metadata)
+        self.turn_rewards = list(self.metadata.pop("turn_rewards"))
+        self.turn_infos = list(self.metadata.pop("turn_infos"))
+        self.metadata.pop("num_actions")
+        self.metadata.pop("sample_index")
+        self._started = True
+        self._at_boundary = True
 
     def finish_max_turns(self) -> None:
         """Truncate an active session after the configured turn limit."""
@@ -412,6 +542,8 @@ class AgentSession:
 
     async def close(self) -> None:
         """Close the environment at most once."""
+        if self._snapshotting:
+            raise RuntimeError("Cannot close during snapshot capture")
         if not self._closed:
             if self.environment is not None:
                 await self.environment.close()
