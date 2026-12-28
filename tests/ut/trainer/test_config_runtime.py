@@ -643,3 +643,19 @@ def test_effective_role_config_keeps_declared_and_active_rules(validated_recipe)
     assert effective["source"] == "train.plan_overrides"
     assert effective["runtime"] == runtime.to_dict()
     assert effective["active_module_matches"] == []
+
+
+def test_python_program_recipe(validated_recipe):
+    """Accept a synchronous Python workflow and reject conflicting harness settings."""
+    config = validated_recipe
+    config["agentic"] = {"runner": "program", "module_path": "examples.gsm8k.program", "max_turns": 2}
+    config["rollout"]["vllm"]["logprobs_mode"] = "raw_logprobs"
+    algorithm = build_algorithm(config["algorithm"])
+    validate_config(config, algorithm)
+    config["agentic"]["codex"] = {}
+    with pytest.raises(ValueError, match="agentic.module_path"):
+        validate_config(config, algorithm)
+    del config["agentic"]["codex"]
+    config["rollout"]["vllm"]["logprobs_mode"] = "processed_logprobs"
+    with pytest.raises(ValueError, match="raw_logprobs"):
+        validate_config(config, algorithm)

@@ -16,12 +16,13 @@
 
 from __future__ import annotations
 
-__all__ = ["CodexRolloutManager", "DeepSeekRolloutManager", "RolloutManager"]
+__all__ = ["CodexRolloutManager", "DeepSeekRolloutManager", "ProgramRolloutManager", "RolloutManager"]
 
 from typing import Any, Optional, Sequence
 
 from hyper_rl.agentic import AgentRunner, ProgramAgentRunner
 from hyper_rl.agentic.codex import CodexProgramFactory, CodexRuntime
+from hyper_rl.agentic.core.program_adapter import ProgramRuntime, PythonProgramFactory
 from hyper_rl.agentic.ds_harness import DeepSeekProgramFactory, DeepSeekRuntime
 from hyper_rl.data.contracts import ExperienceBatch, PromptRecord
 from hyper_rl.rollout.base import GenerationEngine, GenerationSettings
@@ -132,7 +133,7 @@ class _ProgramRolloutManager:
 
     def __init__(
         self,
-        runtime: CodexRuntime | DeepSeekRuntime,
+        runtime: CodexRuntime | DeepSeekRuntime | ProgramRuntime,
         num_return_sequences: int,
         max_new_tokens: int,
         temperature: float,
@@ -247,3 +248,10 @@ class DeepSeekRolloutManager(_ProgramRolloutManager):
 
     program_factory = DeepSeekProgramFactory
     display_name = "DeepSeek Harness"
+
+
+class ProgramRolloutManager(_ProgramRolloutManager):
+    """Run trusted Python workflows against the shared vLLM policy."""
+
+    program_factory = PythonProgramFactory
+    display_name = "Program"

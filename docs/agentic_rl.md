@@ -11,7 +11,7 @@ Agentic determines how the model interacts with tasks; Hyper-RL determines how t
 
 ![Interaction architecture of Agentic RL and Hyper-RL](images/agentic_rl_architecture.svg)
 
-All three runners share the `PromptRecord → Trajectory → ExperienceBatch` contract under one `SyncTrainer`.
+All four runners share the `PromptRecord → Trajectory → ExperienceBatch` contract under one `SyncTrainer`.
 An episode may contain multiple per-call `Trajectory` objects. Rewards are episode-level; training rows preserve each actual generation context.
 
 ## Responsibility Boundaries
@@ -25,18 +25,41 @@ An episode may contain multiple per-call `Trajectory` objects. Rewards are episo
 Synchronous execution is orchestrated by `SyncTrainer` in `hyper_rl/trainer/sync.py`. `hyper_rl/trainer/build.py` constructs the rollout engine
 and selects the rollout manager using `agentic.runner`. Agentic neither bypasses Trainer nor updates model parameters directly.
 
-## Three Execution Paths
+## Four Execution Paths
 
 | `agentic.runner` | Entry point | Episode controller | Use case |
 | --- | --- | --- | --- |
 | `internal` (default) | `RolloutManager` → `AgentRunner` | Hyper-RL internal loop | Custom environments, protocols, Python tools |
 | `codex` | `CodexRolloutManager` → `ProgramAgentRunner` | Codex CLI program | Codex Responses protocol, shell/MCP tools |
 | `deepseek` | `DeepSeekRolloutManager` → `ProgramAgentRunner` | DeepSeek Harness program | DeepSeek Chat protocol and Harness tools |
+| `program` | `ProgramRolloutManager` → `ProgramAgentRunner` | Python `run(ctx)` | Branching, format checks and retries |
 
-Configuration accepts only these three values, not an arbitrary fourth runner. Although `ProgramAgentRunner` is a public Python
-interface, integrating another external harness into `SyncTrainer` still requires runtime, factory, manager, and configuration-validation changes.
 DeepSeek implementation lives in `hyper_rl/agentic/ds_harness/`; YAML runner and subconfiguration remain `deepseek` and
 `agentic.deepseek`.
+
+### Programmable Python workflows
+
+A trusted module defines `async def run(ctx)` and synchronous `grade(prompt, artifact)`.
+Each candidate receives its own `ctx.messages`. Maintain history explicitly and call `await ctx.generate(messages)`
+sequentially for text. The [example](../examples/gsm8k/program.py) retries once on an unparseable answer and scores
+only the final artifact. Each row retains the actual prompt, action and sampled log probabilities.
+GRPO computes an advantage per candidate and maps it to the action positions of each call.
+
+Prepare the eight-device environment, model, data and fresh output directory per the
+[GSM8K guide](../examples/gsm8k/README.md). Replace the whole `agentic` section and leave room for chat formatting and a second call.
+
+```bash
+bash examples/gsm8k/scripts/run_qwen3_4b_8npu.sh native \
+  '--agentic={runner: program, module_path: examples.gsm8k.program, max_turns: 2}' \
+  --rollout.collect_log_probs=true --rollout.max_new_tokens=384 \
+  --evaluation.max_new_tokens=384 --train.max_steps=1
+```
+
+Use synchronous dense Qwen3, vLLM with `raw_logprobs` and GRPO with at least two training candidates.
+`agentic.max_turns` bounds calls per candidate. `agentic.max_episode_tokens` checks prompt plus output per call.
+`agentic.max_concurrent_episodes_per_rank` defaults to 8 and `agentic.request_timeout` to 600 HTTP timeout seconds.
+Missing calls, failed requests, incomplete evidence, nonfinite scores or policy drift fail the group.
+Load only trusted code because workflows run inside the training process.
 
 ### Internal: Framework-Driven Multi-Turn Interaction
 
@@ -211,7 +234,7 @@ The key boundary between Agentic output and training is the token-first contract
 | `worker_policy_version` | Policy version used for generation | Consistent across the batch and matching the requested version |
 
 `build_experience_batch()` validates trajectory alignment and pads into `ExperienceBatch`. Algorithms and Actor then
-consume standard batches without knowing whether episodes came from internal, Codex, or DeepSeek runners.
+consume standard batches without knowing whether episodes came from internal, Python, Codex, or DeepSeek runners.
 
 ## Per-Call Trajectories and Episode GRPO
 
@@ -322,7 +345,7 @@ The following files define complete configurations:
 | --- | --- |
 | Configuration and runner constraints | `hyper_rl/config/validate.py` |
 | Synchronous training orchestration | `hyper_rl/trainer/sync.py` |
-| Three rollout managers | `hyper_rl/rollout/manager.py` |
+| Four rollout managers | `hyper_rl/rollout/manager.py` |
 | Internal episode loop | `hyper_rl/agentic/core/trajectory_runner.py`, `session.py` |
 | External program data plane | `hyper_rl/agentic/core/program_runner.py` |
 | Environments and tools | `hyper_rl/agentic/envs/environment.py`, `hyper_rl/agentic/tools/` |

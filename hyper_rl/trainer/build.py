@@ -29,6 +29,7 @@ from hyper_parallel.trainer.runtime.distributed import create_distributed_setup_
 from hyper_rl.workers.targets import TargetPreparer
 from hyper_rl.workers.engine.residency import TrainingResidency
 from hyper_rl.agentic.codex import CodexRuntime
+from hyper_rl.agentic.core.program_adapter import ProgramRuntime
 from hyper_rl.agentic.ds_harness import DeepSeekRuntime
 from hyper_rl.algorithm.distillation import compose_training_algorithm
 from hyper_rl.algorithm.loss import build_algorithm
@@ -51,7 +52,9 @@ from hyper_rl.workers.actor import Actor
 from hyper_rl.workers.critic import Critic
 from hyper_rl.workers.adapters.router_adapter import install_router_replay
 from hyper_rl.rollout.registry import build_rollout_engine
-from hyper_rl.rollout.manager import CodexRolloutManager, DeepSeekRolloutManager, RolloutManager
+from hyper_rl.rollout.manager import (
+    CodexRolloutManager, DeepSeekRolloutManager, ProgramRolloutManager, RolloutManager,
+)
 from hyper_rl.utils.monitoring.tracker import TrainingTracker
 from hyper_rl.utils.monitoring.config import sanitize_config
 from hyper_rl.trainer.state import RLTrainerState
@@ -540,6 +543,9 @@ class _TrainerBuilder:
             return CodexRolloutManager(runtime=self.codex_runtime, **common)
         if self.deepseek_runtime is not None:
             return DeepSeekRolloutManager(runtime=self.deepseek_runtime, **common)
+        if "program_config" in internal:
+            runtime = ProgramRuntime(self.rollout_engine, internal["program_config"])
+            return ProgramRolloutManager(runtime=runtime, **common)
         return RolloutManager(**generation, **internal)
 
     def _build_rollout_runtime(self) -> None:
@@ -602,6 +608,8 @@ class _TrainerBuilder:
                 "max_episode_tokens": agentic_config.get("max_episode_tokens"),
             }
             self.codex_runtime = CodexRuntime(self.rollout_engine, codex_config)
+        elif runner_name == "program":
+            manager_kwargs["program_config"] = agentic_config
         elif runner_name == "deepseek":
             deepseek_config = {
                 **required_mapping(agentic_config, "deepseek"),
