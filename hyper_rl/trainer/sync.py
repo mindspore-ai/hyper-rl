@@ -19,6 +19,7 @@ import torch
 import torch.distributed as dist
 from hyper_rl.distillation.monitoring import validate_probability_gate
 from hyper_rl.config.schema import required_mapping, uses_colocated_vllm
+from hyper_rl.data.compaction import compact_training_batch
 from hyper_rl.data.experience import pad_agent_call_batch_for_dp
 from hyper_rl.data.contracts import ExperienceBatch
 from hyper_rl.data.prompts import build_prompt_records
@@ -217,6 +218,14 @@ class SyncTrainer:
             timings["restore_training_state"] = time.perf_counter() - stage_started
         if rollout.old_log_probs is None and self.targets.old_log_prob_source != "actor":
             raise RuntimeError("Training rollout did not produce old_log_probs")
+        reporting_batch = None
+        if self.resolved_config.get("agentic", {}).get("compact_calls", False):
+            reporting_batch = rollout
+            mini_batch_size = int(self.resolved_config["train"]["response_mini_batch_size"])
+            rollout = self._run_rank_synchronized(
+                "exact-prefix call compaction",
+                lambda: compact_training_batch(reporting_batch, mini_batch_size),
+            )
         rollout = pad_agent_call_batch_for_dp(rollout, self._dp_group_info)
         if self.teacher_scorer is not None:
             stage_started = time.perf_counter()
@@ -271,7 +280,7 @@ class SyncTrainer:
         self._complete_step(
             step=next_step,
             batch=batch,
-            rollout=rollout,
+            rollout=reporting_batch if reporting_batch is not None else rollout,
             actor_update=actor_update,
             critic_update=critic_update,
             diagnostic_metrics=diagnostic_metrics,

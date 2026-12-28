@@ -187,6 +187,17 @@ See the [repository example](../examples/swe_smith/README.md) for SWE-Smith subs
 and commands. CPU contracts and pending image/NPU acceptance are described in
 [validation scope](../examples/swe_smith/README.md#graph-execution-and-validation-scope).
 
+### Optional exact-prefix compaction
+
+Set `agentic.compact_calls: true` for synchronous dense Qwen3 GRPO with per-call trajectories. The default is off.
+Set `train.response_mini_batch_size` to `train.prompt_batch_size × rollout.num_return_sequences × agentic.max_turns`
+to preserve optimizer update boundaries. Async training, router replay and distillation are unsupported.
+
+Before DP padding and role computation, merge adjacent calls only when the next prompt starts with the entire previous
+prompt and response token sequence. Rewritten templates, summaries and retries with changed prefixes start new segments.
+Training segments retain original call indices and action spans. Observations carry no loss. Reporting uses the original batch.
+Compare sampled probabilities, advantages, loss and gradients on identical calls before benchmarking memory and runtime.
+
 ## How Hyper-RL Consumes Agentic Results
 
 The actual training-step order is in `SyncTrainer._train_step()`:

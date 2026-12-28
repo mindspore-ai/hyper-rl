@@ -187,6 +187,17 @@ SWE-Smith 子集/全量准备、Qwen3.5/3.8 配方及运行命令见
 [仓库示例](../examples/swe_smith/README.zh.md)；CPU 合同与待完成的镜像/NPU 验收见
 [验证范围](../examples/swe_smith/README.zh.md#图执行与验证范围)。
 
+### 可选的精确前缀压缩
+
+在同步稠密 Qwen3 GRPO 配方中设置 `agentic.compact_calls: true`，默认关闭。
+仅适用于逐调用采样路径。将 `train.response_mini_batch_size` 设为
+`train.prompt_batch_size × rollout.num_return_sequences × agentic.max_turns`，保证压缩前后优化器更新边界一致。
+异步、路由回放和蒸馏不支持此开关。
+
+在 DP 补齐和角色计算前，只有下一次输入逐 Token 包含上一次完整输入与输出前缀时才能合并。
+摘要、模板改写或重试造成前缀不同时开启新片段。训练片段保留原始调用索引与动作区间，工具观察不参与损失。
+原始批次继续用于日志与统计。用同一批轨迹核对动作概率、优势、损失与梯度后，再测量峰值显存与训练时间。
+
 ## Hyper-RL 如何消费 Agentic 结果
 
 一次训练 step 的真实顺序位于 `SyncTrainer._train_step()`：

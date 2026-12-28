@@ -915,6 +915,18 @@ def validate_config(config: Mapping[str, Any], algorithm: RLAlgorithm) -> None:
     _validate_training_optimizer(train, rollout, model, algorithm)
     model_registration = build_model_registration(config)
     _validate_model_scope(config, model_registration)
+    compact = agentic.get("compact_calls", False)
+    if not isinstance(compact, bool):
+        raise ValueError("agentic.compact_calls must be a boolean")
+    if compact:
+        if (agentic.get("runner", "internal") == "internal" or algorithm.name != "grpo"
+                or model_registration.family != "qwen3" or router_replay_mode(config) != "disabled"
+                or parse_distillation_config(config.get("distillation")).enabled):
+            raise ValueError("agentic.compact_calls requires segmented dense Qwen3 GRPO without replay or distillation")
+        candidates = int(train.get("prompt_batch_size", 1)) * int(rollout.get("num_return_sequences", 0))
+        max_rows = candidates * int(agentic.get("max_turns", 0))
+        if int(train["response_mini_batch_size"]) != max_rows:
+            raise ValueError("agentic.compact_calls requires response_mini_batch_size to cover all calls")
     _validate_token_log_probs(config, model_registration, algorithm)
     _validate_dynamic_batching(config, model_registration, algorithm)
     _validate_model_and_data_paths(model, data, evaluation)
@@ -1107,6 +1119,7 @@ def _validate_codex_mcp_servers(codex: Mapping[str, Any]) -> None:
 def validate_async_config(config: Mapping[str, Any]) -> AsyncTrainingConfig:
     """Admit only validated GRPO/topology/task combinations before creating models."""
     validate_unified_config(config)
+    _require_async(not config.get("agentic", {}).get("compact_calls"), "Call compaction requires synchronous GRPO")
     settings = AsyncTrainingConfig.from_mapping(config.get("async_training", {}))
     data, rollout, agent = (config.get(key, {}) for key in ("data", "rollout", "agentic"))
     train = config.get("train", {})
@@ -1200,6 +1213,7 @@ def validate_colocate_async_config(config: Mapping[str, Any]) -> ColocateAsyncCo
     """Admit single-node Qwen3 dense GRPO with internal or existing Codex sampling."""
     validate_unified_config(config)
     _require_async("async_training" not in config, "Choose either async_training or colocate_async")
+    _require_async(not config.get("agentic", {}).get("compact_calls"), "Call compaction requires synchronous GRPO")
     settings = ColocateAsyncConfig.from_mapping(required_mapping(config, "colocate_async"))
     dp_size = _validate_colocate_topology(config)
     _validate_colocate_generation(config)
