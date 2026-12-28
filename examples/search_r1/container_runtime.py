@@ -136,7 +136,7 @@ class SearchFeedback:
 
 CANDIDATE_IMAGE = "hyper-rl-codex:0.152.1-arm64"
 
-IMAGE = "swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/hyper-rl:v0.23.0.post1-code-agent-arm64"
+IMAGE = "hyper-rl:0.30.0-a2"
 
 
 PROBE = r'''

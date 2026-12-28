@@ -14,7 +14,7 @@
 # ============================================================================
 """HCCL routes from Trainer producers to rollout workers."""
 
-__all__ = ["HCCLWeightTransport"]
+__all__ = ["HCCLWeightTransport", "close_weight_group"]
 
 
 import logging
@@ -53,7 +53,7 @@ def _rpc_with_collective(
     try:
         if rank == 0:
             executor = ThreadPoolExecutor(max_workers=1)
-            request = executor.submit(client.collective_rpc, method, kwargs, endpoint)
+            request = executor.submit(client.collective_rpc, method, kwargs, endpoint, timeout=timeout)
         local_result = local_action()
         if request is not None:
             results = request.result(timeout=timeout)
@@ -70,8 +70,15 @@ def _rpc_with_collective(
     return local_result, gathered[0]
 
 
+def close_weight_group(group: Any) -> None:
+    """Use PyHCCL's synchronized native destroy while the device is still live."""
+    group.close()
+    if group.available:
+        raise RuntimeError("Packed HCCL communicator is still available after close")
+
+
 class HCCLWeightTransport:
-    """Own HCCL routes and broadcasts for both direct and gather publication."""
+    """Own the stateless producer and receiver group for full-gather publication."""
     name = "hccl"
 
     def __init__(
@@ -82,15 +89,14 @@ class HCCLWeightTransport:
     ) -> None:
         """Defer stateless route creation until both layouts are available."""
         if data_parallel_size <= 0:
-            raise ValueError("Direct HCCL data_parallel_size must be positive")
+            raise ValueError("HCCL data_parallel_size must be positive")
         if tensor_parallel_size <= 0:
-            raise ValueError("Direct HCCL tensor_parallel_size must be positive")
+            raise ValueError("HCCL tensor_parallel_size must be positive")
         self._data_parallel_size = int(data_parallel_size)
         self._tensor_parallel_size = int(tensor_parallel_size)
-        self._groups: dict[tuple[int, int], Any] = {}
-        self._group_ids: dict[tuple[int, int], str] = {}
         self._packed_group: Optional[Any] = None
         self._packed_group_id: Optional[str] = None
+        self._ready = False
         self._endpoint: Optional[str] = None
         self._failed_buffers: list[Any] = []
 
@@ -111,26 +117,19 @@ class HCCLWeightTransport:
         )
 
     def _resolve_endpoint(self, client: VLLMWeightSyncClientMixin) -> str:
-        """Bind both transmission paths to one immutable shared endpoint."""
+        """Bind the publication group to one immutable shared endpoint."""
         endpoint = shared_endpoint(client)
         if self._endpoint is not None and endpoint != self._endpoint:
             raise RuntimeError(f"Weight-sync rollout endpoint changed: {self._endpoint} -> {endpoint}")
         self._endpoint = endpoint
         return endpoint
 
-
-
-
-
-
-
-
-
-
     def prepare_packed(self, client: VLLMWeightSyncClientMixin) -> str:
         """Create one rank-zero producer group containing every rollout worker."""
         endpoint = self._resolve_endpoint(client)
         if self._packed_group_id is not None:
+            if not self._ready:
+                raise RuntimeError("Packed HCCL initialization did not complete")
             return endpoint
         rank = dist.get_rank()
         master_port = coordinator_call("HCCL rendezvous port", _open_port)
@@ -141,18 +140,21 @@ class HCCLWeightTransport:
             "world_size": 1 + self._data_parallel_size * self._tensor_parallel_size,
         }
 
-        def join() -> Any:
+        def join() -> None:
             """Only Trainer rank zero joins the full-gather producer group."""
-            return self._trainer_init(init_info) if rank == 0 else None
+            if rank == 0:
+                self._packed_group = self._trainer_init(init_info)
 
-        group, worker_results = _rpc_with_collective(
+        # Retain ownership even if a worker joins but its reply is lost.
+        self._packed_group_id = group_id
+        _, worker_results = _rpc_with_collective(
             client, endpoint, "init_packed_weight_group",
             {"group_id": group_id, **init_info,
              "expected_data_parallel_size": self._data_parallel_size,
              "expected_tensor_parallel_size": self._tensor_parallel_size},
             join, timeout=180,
         )
-        if not isinstance(worker_results, list) or not worker_results:
+        if not isinstance(worker_results, list) or len(worker_results) != init_info["world_size"] - 1:
             raise RuntimeError(
                 f"Packed full-gather returned invalid workers: {worker_results}"
             )
@@ -173,9 +175,7 @@ class HCCLWeightTransport:
                     f"Packed full-gather returned an invalid worker rank: {result}"
                 )
             coordinates.add(coordinate)
-        if rank == 0:
-            self._packed_group = group
-        self._packed_group_id = str(group_id)
+        self._ready = True
         return endpoint
 
     def send_packed_bucket(
@@ -189,7 +189,7 @@ class HCCLWeightTransport:
         policy_version: int,
     ) -> PackedWeightAck:
         """Broadcast one complete-parameter bucket to every rollout worker."""
-        if context != self._endpoint or self._packed_group_id is None:
+        if context != self._endpoint or not self._ready or self._packed_group_id is None:
             raise RuntimeError("Packed full-gather HCCL group is not initialized")
         rank = dist.get_rank()
 
@@ -223,11 +223,16 @@ class HCCLWeightTransport:
                  "total_bytes": int(total_bytes), "policy_version": int(policy_version)},
                 broadcast, timeout=600,
             )
+            self._validate_bucket_replies(results, total_bytes)
         except Exception:
             if rank == 0 and packed is not None:
                 self._failed_buffers.append(packed)
             raise
-        if not isinstance(results, list) or not results:
+        return PackedWeightAck(bucket_index, total_bytes, len(results))
+
+    def _validate_bucket_replies(self, results: Any, total_bytes: int) -> None:
+        """Require a distinct receipt for every worker before releasing the buffer."""
+        if not isinstance(results, list) or len(results) != self._data_parallel_size * self._tensor_parallel_size:
             raise RuntimeError(f"Packed HCCL returned invalid ACKs: {results}")
         coordinates = set()
         for result in results:
@@ -247,17 +252,45 @@ class HCCLWeightTransport:
                     f"Packed HCCL returned an invalid worker coordinate: {result}"
                 )
             coordinates.add(coordinate)
-        return PackedWeightAck(
-            bucket_index,
-            total_bytes,
-            self._data_parallel_size * self._tensor_parallel_size,
+
+    def release_before_server_stop(self, client: VLLMWeightSyncClientMixin) -> None:
+        """Close the sender and all receivers concurrently while worker RPC is available."""
+        group_id = self._packed_group_id
+        if group_id is None:
+            return
+        endpoint = self._resolve_endpoint(client)
+        # A timed-out RPC can already have destroyed the native handle. Never reuse it.
+        self._packed_group_id = None
+        self._ready = False
+
+        def release_sender() -> None:
+            if dist.get_rank() == 0:
+                if self._packed_group is None:
+                    raise RuntimeError("Packed HCCL producer did not join the group")
+                close_weight_group(self._packed_group)
+
+        _, replies = _rpc_with_collective(
+            client, endpoint, "close_packed_weight_group", {"group_id": group_id}, release_sender, timeout=90,
         )
+        workers = self._data_parallel_size * self._tensor_parallel_size
+        missing = set(range(1, workers + 1))
+        if not isinstance(replies, list):
+            raise RuntimeError(f"Invalid HCCL close replies for {group_id}: {replies}")
+        for reply in replies:
+            if (not isinstance(reply, Mapping) or reply.get("group_id") != group_id
+                    or reply.get("closed") is not True or type(reply.get("group_rank")) is not int
+                    or reply["group_rank"] not in missing):
+                raise RuntimeError(f"Invalid HCCL close acknowledgement for {group_id}: {reply}")
+            missing.remove(reply["group_rank"])
+        if missing:
+            raise RuntimeError(f"Missing HCCL close acknowledgements for {group_id} from ranks {sorted(missing)}")
+        if dist.get_rank() == 0:
+            logger.info("Closed packed HCCL group %s: producer=0 receivers=%d", group_id, workers)
 
     def close(self) -> None:
-        """Release trainer-side communicator references."""
+        """Drop references and failed buffers only after worker shutdown."""
         self._failed_buffers.clear()
-        self._groups.clear()
-        self._group_ids.clear()
+        self._ready = False
         self._packed_group = None
         self._packed_group_id = None
         self._endpoint = None

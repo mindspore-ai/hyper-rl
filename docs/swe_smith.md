@@ -88,7 +88,7 @@ The recipe controls independent grader resources and timeouts; external terminat
 
 ## Graph Execution Configuration
 
-Pinned vLLM 0.23.0 / vLLM-Ascend 0.23.0.post1 with rollout DP1 supports explicit FULL_DECODE_ONLY:
+Pinned vLLM 0.30.0 / vLLM-Ascend 0.30.0 with rollout DP1 supports explicit FULL_DECODE_ONLY:
 Set `enforce_eager=false`, add the following under `rollout.vllm`, and retain `max_num_seqs=4`.
 
 ```yaml

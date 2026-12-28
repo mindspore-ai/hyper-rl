@@ -17,16 +17,11 @@
 # Run the full eight-device Qwen3-4B GSM8K recipe from the mounted checkout.
 set -euo pipefail
 mode=${1:-}
-registry=swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/hyper-rl
+image=${IMAGE:-hyper-rl:0.30.0-a2}
 mounts=()
 case "$mode" in
-    native) image="$registry:v0.23.0.post1-code-agent-arm64" ;;
-    unified)
-        image="$registry:consistency-v0.30.0-cann9.2.1-arm64"
-        wheel=$(realpath -- "${V4_WHEEL:?Set V4_WHEEL to the patched V4 attention wheel}")
-        [[ -f "$wheel" ]]
-        mounts+=(-v "$wheel:/wheels/$(basename -- "$wheel"):ro" -e HCCL_DETERMINISTIC=true)
-        ;;
+    native) ;;
+    unified) mounts+=(-e HCCL_DETERMINISTIC=true) ;;
     *) echo "Usage: $0 {native|unified} [--section.field=value ...]" >&2; exit 2 ;;
 esac
 shift
@@ -38,9 +33,6 @@ data=$(realpath -- "${GSM8K_DATA:?Set GSM8K_DATA to the prepared 6400/500 splits
 for split in train test; do
     [[ -f "$data/$split.parquet" ]] || { echo "Missing $data/$split.parquet" >&2; exit 1; }
 done
-if [[ -n "${EXTRA_WHEELS:-}" ]]; then
-    mounts+=(-v "$(realpath -- "$EXTRA_WHEELS"):/deps:ro" -e PIP_NO_INDEX=1 -e PIP_FIND_LINKS=/deps)
-fi
 result=$(realpath -m -- "${GSM8K_RESULTS:?Set GSM8K_RESULTS to a new run directory}")
 mkdir -p -- "$(dirname -- "$result")"
 mkdir -- "$result"
@@ -60,22 +52,6 @@ docker run --rm --privileged --network host --shm-size 64g \
         trap "chown -R $RESULT_OWNER /results" EXIT
         export PYTHONPATH=/repo/.:/repo:${PYTHONPATH:-}
         unset PYTORCH_NPU_ALLOC_CONF
-        if [[ "$MODE" == unified ]]; then
-            source /usr/local/Ascend/cann/set_env.sh
-            sha256sum /wheels/*.whl
-            python -m pip install --no-index --no-deps --target /opt/hp-v4 /wheels/*.whl
-            export PYTHONPATH=/opt/hp-v4:$PYTHONPATH
-        else
-            source /usr/local/Ascend/ascend-toolkit/set_env.sh
-            python docker/patches/patch_sampler.py --record /tmp/sampler.json
-            fix=/repo/docker/patches/vllm-dp-coordinator-timeout.patch
-            if patch --batch --forward --dry-run -p1 -d /vllm-workspace/vllm < "$fix" >/dev/null; then
-                patch --batch --forward -p1 -d /vllm-workspace/vllm < "$fix"
-            else
-                patch --force --dry-run -R -p1 -d /vllm-workspace/vllm < "$fix"
-            fi
-        fi
-        python -m pip install --no-deps peft==0.21.2 accelerate==1.12.0
         bash docker/install_runtime.sh
         python -m torch.distributed.run --nnodes=1 --nproc_per_node=8 \
             --master_addr=127.0.0.1 --master_port=64599 scripts/train_rl.py "examples/gsm8k/configs/qwen3_4b_gsm8k_${MODE}_50step.yaml" "$@"

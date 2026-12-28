@@ -135,9 +135,10 @@ class TestMoEWeightSync(unittest.TestCase):
             vllm_worker._patch_dp_weight_rpc()
             self.assertIs(Client.collective_rpc_async, installed)
             client = Client()
-            results = asyncio.run(client.collective_rpc_async("get_policy_version"))
-            self.assertEqual(results, [{'engine': 0, 'method': "get_policy_version"},
-                                       {'engine': 1, 'method': "get_policy_version"}])
+            for method in ("get_policy_version", "init_packed_weight_group", "receive_packed_weights",
+                           "close_packed_weight_group"):
+                results = asyncio.run(client.collective_rpc_async(method))
+                self.assertEqual(results, [{"engine": i, "method": method} for i in (0, 1)])
             self.assertEqual(asyncio.run(client.collective_rpc_async("other")), ["original", "other"])
 
     def test_native_expert_map_rejects_duplicate_local_ids(self) -> None:

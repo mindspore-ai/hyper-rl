@@ -1,0 +1,14 @@
+*
+!.artifacts/
+.artifacts/*
+!.artifacts/hyper_parallel-*.whl
+!.artifacts/antlr4_python3_runtime-*.whl
+!.artifacts/omegaconf-*.whl
+!.artifacts/manifest.json
+!.artifacts/runtime/
+!requirements.txt
+!pyproject.toml
+!MANIFEST.in
+!hyper_rl/
+!docker/
+**/__pycache__/

@@ -33,7 +33,7 @@ class TestUnifiedParserEvidence(unittest.IsolatedAsyncioTestCase):
     uses_engine_adapters = False
 
     def setUp(self) -> None:
-        """Provide the reviewed 0.23 public Parser property and generator signature."""
+        """Provide the reviewed 0.30 public Parser property and generator signature."""
         class Hermes:
             """Preserve real input text in the fixture parser result."""
 
@@ -54,7 +54,7 @@ class TestUnifiedParserEvidence(unittest.IsolatedAsyncioTestCase):
                 return reason.removeprefix("<think>"), content
 
         class Coder:
-            """Expose the additional reviewed 0.23 delegate without native dependencies."""
+            """Expose the additional reviewed 0.30 delegate without native dependencies."""
 
             def extract_tool_calls(self, model_output: str, request: Any) -> SimpleNamespace:
                 """Preserve the actual XML fixture delegate input."""

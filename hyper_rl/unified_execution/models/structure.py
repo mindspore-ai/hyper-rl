@@ -35,7 +35,7 @@ from hyper_rl.unified_execution.execution_plan import (
     pik_row_matches,
     pik_row_options,
 )
-from hyper_rl.unified_execution.models import get_model_family
+from hyper_rl.unified_execution.models import ModelFamily, get_model_family, resolve_runtime_symbol
 
 
 def _module_type(module: Any) -> str:
@@ -61,7 +61,7 @@ def model_structure(model: Any) -> dict[str, Any]:
             first_names[identity] = name
     for path, module in model.named_modules():
         if isinstance(module, GroupedExpertsModule):
-            modules[path] = "qwen3_moe.packed_experts"
+            modules[path] = f"{model.config.model_type}.packed_experts"
         if isinstance(module, GroupedQueryAttentionModule):
             modules[path] = f"{GroupedQueryAttentionModule.__module__}.{GroupedQueryAttentionModule.__qualname__}"
     return {"modules": modules, "parameters": parameters, "aliases": aliases}
@@ -168,21 +168,23 @@ def capture_training_structure(model: Any, payload: dict, *, inference: bool = F
     """
     payload = parse_unified_payload(payload)
     family = get_model_family(getattr(model.config, "model_type", None))
-    if family.model_type != payload.get("model_family", "qwen3"):
+    if family.model_type != payload["model_family"]:
         raise ValueError("Unified model family differs from the Actor contract")
     if getattr(model.config, "attention_dropout", 0.0) != 0.0:
         raise ValueError("Unified training requires attention_dropout=0")
     if family.moe:
         ep_size = payload.get("expert_parallelism", {}).get("inference" if inference else "training", 1)
-        _validate_experts(model, family.execution_types(), ep_size, inference=inference)
+        _validate_experts(model, family, ep_size, inference=inference)
     _validate_pik_components(model, payload, inference=inference)
     structure = model_structure(model)
     replaced = set(getattr(model, "_hp_replaced_module_fqns", ()))
     parallelism = payload["parallelism" if inference else "training_parallelism"]
-    for entry in payload["compute_plan_overrides"]:
+    enabled = {"cp": not inference and parallelism["cp"] > 1, "ep": False, "low_precision": False,
+               "sequence_parallel": parallelism["sequence_parallel"]}
+    for entry in payload["plan_overrides"]:
+        if (entry.get("replace") or {}).get("kind") != "module":
+            continue
         condition = entry.get("when")
-        enabled = {"cp": not inference and parallelism["cp"] > 1, "ep": False, "low_precision": False,
-                   "sequence_parallel": parallelism["sequence_parallel"]}
         if condition is not None and not enabled[condition]:
             continue
         patterns = entry["match"] if isinstance(entry["match"], list) else [entry["match"]]
@@ -193,11 +195,18 @@ def capture_training_structure(model: Any, payload: dict, *, inference: bool = F
     return {"structure": structure, "fingerprint": fingerprint(structure)}
 
 
-def _validate_experts(model: nn.Module, owners: dict[str, type], ep_size: int, *, inference: bool) -> None:
+def _validate_experts(model: nn.Module, family: ModelFamily, ep_size: int, *, inference: bool) -> None:
     """Verify native HP module ownership while retaining the model's router."""
     # Optional runtime classes are imported only for an MoE structure audit.
     # pylint: disable=import-outside-toplevel
     from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_grouped_experts import EPGroupedExperts
+
+    owners = family.execution_types()
+    expert_forward = GroupedExpertsModule.forward
+    if inference and ep_size > 1:
+        if family.rollout_expert_class is None:
+            raise ValueError(f"No rollout EP forward registered for {family.model_type}")
+        expert_forward = resolve_runtime_symbol(family.rollout_expert_class).forward
 
     for index, layer in enumerate(model.model.layers):
         mlp = _unwrap_activation_module(_unwrap_activation_module(layer).mlp)
@@ -209,13 +218,10 @@ def _validate_experts(model: nn.Module, owners: dict[str, type], ep_size: int, *
             raise ValueError(f"Unified MoE requires source-side router weighting at {path}")
         _require_forward_path(mlp, (owners["moe_block"].forward,), path)
         _require_forward_path(mlp.gate, (owners["router"].forward,), path + ".gate")
-        if inference and ep_size > 1:
-            from hyper_rl.unified_execution.vllm.moe.grouped_experts import RolloutEPGroupedExperts
-            _require_forward_path(experts, (RolloutEPGroupedExperts.forward,), path + ".experts")
-        else:
-            _require_forward_path(experts, (GroupedExpertsModule.forward,), path + ".experts")
-            if ep_size > 1 and (not isinstance(experts, EPGroupedExperts) or experts.ep_context.mesh.size() != ep_size):
-                raise ValueError(f"Training expert ownership differs at {path}")
+        _require_forward_path(experts, (expert_forward,), path + ".experts")
+        if not inference and ep_size > 1 and (
+                not isinstance(experts, EPGroupedExperts) or experts.ep_context.mesh.size() != ep_size):
+            raise ValueError(f"Training expert ownership differs at {path}")
 
 
 def training_sequence_multiple(model: nn.Module, *, tp_size: int, cp_size: int,
@@ -237,7 +243,7 @@ def training_sequence_multiple(model: nn.Module, *, tp_size: int, cp_size: int,
 
 def _validate_pik_components(model: nn.Module, payload: dict, *, inference: bool) -> None:
     """Check every row replacement after HP build, before model execution."""
-    family = payload.get("model_family", "qwen3")
+    family = payload["model_family"]
     options = pik_row_options(payload["plan_overrides"], family)
     if options is None:
         return

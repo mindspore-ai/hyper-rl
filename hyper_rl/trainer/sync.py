@@ -111,7 +111,10 @@ class SyncTrainer:
             )
         if hasattr(self, "sampler"):
             self.sampler.set_epoch(self.state.epoch)
-        data_iterator = iter(self.train_dataloader)
+        # Reconstructing an existing iterator draws a worker seed even with zero
+        # workers. Keep the restored CPU RNG at the uninterrupted step boundary.
+        with torch.random.fork_rng(devices=[], enabled=self.state.global_step > 0):
+            data_iterator = iter(self.train_dataloader)
         while self.state.global_step < self.state.max_steps:
             if getattr(self, "_prefetched_batch", None) is None:
                 batch, data_iterator = self._next_batch(data_iterator)
@@ -260,9 +263,7 @@ class SyncTrainer:
             stage_started = time.perf_counter()
             critic_update = self.critic.update(experience)
             timings["update_critic"] = time.perf_counter() - stage_started
-        stage_started = time.perf_counter()
-        self.publication.publish(next_step)
-        timings["weight_sync"] = time.perf_counter() - stage_started
+        staged_checkpoint = self._publish_step(next_step, timings)
         if self.residency.offload_manager is not None:
             diagnostic_metrics.update(self.residency.metrics)
         timings["step"] = time.perf_counter() - step_started
@@ -275,7 +276,30 @@ class SyncTrainer:
             actor_update=actor_update,
             critic_update=critic_update,
             diagnostic_metrics=diagnostic_metrics,
+            staged_checkpoint=staged_checkpoint,
         )
+
+    def _publish_step(self, step: int, timings: dict[str, float]) -> bool:
+        """Stage intermediate Level 2 saves before offload to avoid a second destructive sleep."""
+        staged = (
+            step < self.state.max_steps
+            and uses_colocated_vllm(self.resolved_config)
+            and self.resolved_config["rollout"]["vllm"].get("sleep_level", 1) == 2
+            and self.checkpoints.will_save(step)
+        )
+
+        def stage_checkpoint() -> None:
+            started = time.perf_counter()
+            self.checkpoints.stage_periodic(step)
+            timings["checkpoint_stage"] = time.perf_counter() - started
+
+        started = time.perf_counter()
+        if staged:
+            self.publication.publish(step, before_offload=stage_checkpoint)
+        else:
+            self.publication.publish(step)
+        timings["weight_sync"] = time.perf_counter() - started - timings.get("checkpoint_stage", 0.0)
+        return staged
 
     def _complete_step(
         self,
@@ -286,9 +310,15 @@ class SyncTrainer:
         actor_update: Any,
         critic_update: Optional[Any],
         diagnostic_metrics: Mapping[str, float],
+        staged_checkpoint: bool = False,
     ) -> None:
         """Record, evaluate, and checkpoint one successfully published policy."""
         self.state.global_step = step
+        # Prompt batches are complete on every DP replica. Count each candidate
+        # once, regardless of CP replication or padding of multi-turn calls.
+        candidates = self.resolved_config["rollout"]["num_return_sequences"]
+        self.state.consumed_samples += len(batch["sample_indices"]) * self.parallel_dims.dp_size * candidates
+        self.state.consumed_tokens += actor_update.valid_tokens
         rollout_metrics, samples = summarize_rollout(
             rollout,
             batch,
@@ -324,6 +354,9 @@ class SyncTrainer:
                 samples=samples,
                 sample_tables={"validation/samples": validation_samples},
             )
+        if staged_checkpoint:
+            self.checkpoints.commit_staged(self.state)
+            return
         if checkpoint_will_save and uses_colocated_vllm(self.resolved_config):
             if step == self.state.max_steps:
                 self._close_rollout_for_final_checkpoint()

@@ -1,0 +1,14 @@
+--- a/attention/lightning_indexer_v2/op_kernel/arch35/vf/lightning_indexer_v2_vector1.h
++++ b/attention/lightning_indexer_v2/op_kernel/arch35/vf/lightning_indexer_v2_vector1.h
+@@ -121,3 +121,4 @@
+         BroadcastLane(regwBrc, regW, i + 1);
+-        WeightedAccum(regSum1, regQK, regwBrc, maskAllB32);
++        // Match ReduceSum2LoopBody: accumulate heads in order, including the single-row tail.
++        WeightedAccum(regSum0, regQK, regwBrc, maskAllB32);
+     }
+@@ -149,3 +150,4 @@
+         BroadcastLane(regwBrc, regW, i + 1);
+-        WeightedAccum(regSum1, regQK, regwBrc, maskAllB32);
++        // Match ReduceSum2LoopBody: accumulate heads in order, including the single-row tail.
++        WeightedAccum(regSum0, regQK, regwBrc, maskAllB32);
+     }

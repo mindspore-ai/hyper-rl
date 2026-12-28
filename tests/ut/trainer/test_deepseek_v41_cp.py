@@ -27,14 +27,13 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.in
     CSA2Indexer,
     CSA2IndexerOutput,
 )
-from hyper_parallel.components.modules.attention.compressed_sparse_attention2.indexer_kl_loss import (
-    shared_compressed_indexer_kl_loss,
-)
+from hyper_parallel.components.ops import dsa_indexer_kl
 from hyper_rl.algorithm import build_algorithm
 from hyper_rl.config.loader import load_config
 from hyper_rl.config.validate import validate_config
 from hyper_rl.rollout.vllm import build_vllm_engine
 from hyper_rl.workers.actor import Actor
+from hyper_rl.workers.adapters.context_parallel import padded_sequence_length
 from hyper_rl.workers.adapters.deepseek_v41 import bind_context_parallel
 from hyper_rl.workers.engine.model import _prepare_role_model, resolve_model
 from tests.support.repo_paths import repo_root
@@ -45,7 +44,7 @@ def test_cp_recipe(tmp_path: Path, cp: int, pcp: int, monkeypatch: pytest.Monkey
     """Keep eight devices while choosing training and inference context sizes independently."""
     path = repo_root(__file__) / "examples/gsm8k/configs/deepseek_v41_tiny_gsm8k_8npu.yaml"
     config = load_config(str(path), [
-        f"--train.accelerator.dp_shard={8 // cp}", f"--train.accelerator.cp={cp}",
+        f"--train.fsdp_config.dp_shard_size={8 // cp}", f"--train.accelerator.cp_size={cp}",
         f"--rollout.vllm.data_parallel_size={8 // pcp}", f"--rollout.vllm.context_parallel_size={pcp}",
     ])
     (tmp_path / "config.json").write_text(json.dumps({
@@ -114,7 +113,9 @@ def _role(size, rank, *, bound=True):
 
 @pytest.mark.parametrize("size", [2, 4])
 @pytest.mark.parametrize("valid", [3, 7])
-def test_cp_matches_dense_targets_and_gradients(size: int, valid: int, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("minimum", [1, 16])
+def test_cp_matches_dense_targets_and_gradients(size: int, valid: int, minimum: int,
+                                                monkeypatch: pytest.MonkeyPatch) -> None:
     """Include cross-shard labels, alignment padding and completely masked ranks."""
     ids = torch.arange(1, 8).unsqueeze(0)
     mask = ids <= valid
@@ -126,9 +127,10 @@ def test_cp_matches_dense_targets_and_gradients(size: int, valid: int, monkeypat
     (expected * targets).sum().backward()
     parts = []
     gradients = []
-    width = 8 // size
+    width = max(8, minimum) // size
     for rank in range(size):
         model = _role(size, rank)
+        model.unified_min_sequence_length = minimum
         actor = SimpleNamespace(actor_model=model)
         local = Actor.sequence_log_probs(actor, ids, mask, cp_local=True)
         weights = Actor._local_targets(actor, targets)
@@ -137,8 +139,8 @@ def test_cp_matches_dense_targets_and_gradients(size: int, valid: int, monkeypat
         parts.append(local.detach())
         packed = model.inputs["packed_seq_params"]
         assert (packed.local_query_start, packed.local_query_length, packed.global_sequence_length) == (
-            rank * width, width, 8)
-        assert packed.document_boundaries() == (0, 8)
+            rank * width, width, width * size)
+        assert packed.document_boundaries() == (0, width * size)
         positions = torch.arange(rank * width, (rank + 1) * width).unsqueeze(0)
         torch.testing.assert_close(model.inputs["position_ids"], positions)
         torch.testing.assert_close(model.inputs["router_token_mask"], positions < valid)
@@ -153,15 +155,65 @@ def test_cp_matches_dense_targets_and_gradients(size: int, valid: int, monkeypat
 
     monkeypatch.setattr(torch.distributed, "all_gather", gather)
     with torch.no_grad():
-        restored = Actor.sequence_log_probs(SimpleNamespace(actor_model=_role(size, 0)), ids, mask)
+        model = _role(size, 0)
+        model.unified_min_sequence_length = minimum
+        restored = Actor.sequence_log_probs(SimpleNamespace(actor_model=model), ids, mask)
     assert restored.shape == expected.shape
     torch.testing.assert_close(restored[targets], expected[targets])
+
+
+@pytest.mark.parametrize("length,expected", [(193, 256), (256, 256), (257, 260), (1062, 1064)])
+def test_cp_minimum_is_not_an_alignment(length: int, expected: int) -> None:
+    """A CP4 minimum of 64 per rank should not turn into a new 256-token alignment."""
+    assert padded_sequence_length(length, 4, 256) == expected
+
+
+@pytest.mark.parametrize("trailing", [0, 80])
+def test_no_cp_minimum_restores_scores_and_masks(trailing: int) -> None:
+    """Rank-local short prompts also need the kernel minimum without adding a sampled action."""
+    model = _role(1, 0)
+    model.unified_min_sequence_length = 64
+    actor = Actor(model, SimpleNamespace(), 1, optimizer=torch.optim.SGD(model.parameters(), lr=0.1),
+                  device=torch.device("cpu"))
+    ids = torch.tensor([[2, 3, 4, 5]])
+    mask = torch.ones_like(ids, dtype=torch.bool)
+    expected = model.weight[ids[:, :-1]].log_softmax(-1).gather(-1, ids[:, 1:, None]).squeeze(-1)
+    actual = actor.sequence_log_probs(torch.nn.functional.pad(ids, (0, trailing)),
+                                      torch.nn.functional.pad(mask, (0, trailing)))
+    assert actual.shape == (1, 3 + trailing)
+    torch.testing.assert_close(actual[:, :3], expected)
+    assert model.inputs["attention_mask"] is None
+    torch.testing.assert_close(model.inputs["router_token_mask"], torch.nn.functional.pad(mask, (0, 60)))
+    actual[:, :3].sum().backward()
+    assert model.weight.grad[0].count_nonzero() == 0
 
 
 def test_cp_rejects_missing_attention_mesh() -> None:
     """Never silently use CP1 attention for sharded queries."""
     with pytest.raises(ValueError, match="CSA2"):
         _role(2, 0, bound=False)
+
+
+@pytest.mark.parametrize("degree", [2, 4])
+def test_cp_only_pads_to_the_mesh(degree: int) -> None:
+    """Do not realign query boundaries or add padding between CP shards."""
+    padded = ((1062 + degree - 1) // degree) * degree
+    ids = (torch.arange(1062) % 10).unsqueeze(0)
+    valid = torch.ones_like(ids, dtype=torch.bool)
+    expected = torch.zeros(1, ids.size(1) - 1, dtype=torch.bool)
+    expected[0, [padded // degree - 1, padded // degree, 1056, 1060]] = True
+    masks, targets = [], []
+    for rank in range(degree):
+        model = _role(degree, rank)
+        actor = SimpleNamespace(actor_model=model)
+        local = Actor.sequence_log_probs(actor, ids, valid, cp_local=True)
+        params = model.inputs["packed_seq_params"]
+        assert params.local_query_start == padded // degree * rank
+        assert local.shape == (1, padded // degree)
+        masks.append(model.inputs["router_token_mask"])
+        targets.append(Actor._local_targets(actor, expected))
+    assert torch.equal(torch.cat(masks, dim=1), torch.nn.functional.pad(valid, (0, padded - 1062)))
+    assert torch.equal(torch.cat(targets, dim=1), torch.nn.functional.pad(expected, (0, padded - 1061)))
 
 
 def test_tp_cp_indexer_selection() -> None:
@@ -213,7 +265,7 @@ def test_indexer_kl_global_mean(size, valid):
             rows = slice(rank * width, (rank + 1) * width)
             with scope:
                 out = indexer(CSA2IndexerOutput(choices[:, rows], key, None, query[:, rows], weights[:, rows]))
-                kl = shared_compressed_indexer_kl_loss(
+                kl = dsa_indexer_kl(
                     out.index_query, key, out.merge_weight, teacher[:, :, rows], bank,
                     out.topk_indices, torch.zeros(2), attention_scale=.5, loss_coeff=indexer.loss_coeff)
                 # A zero main loss still receives the independent auxiliary gradient.

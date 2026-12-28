@@ -225,7 +225,7 @@ class TestCallPublication(unittest.IsolatedAsyncioTestCase):
                    "vllm.entrypoints.serve": serve, "vllm.sampling_params": sampling, "fastapi": fastapi}
         with patch.dict("sys.modules", modules), patch(
                 "hyper_rl.async_runtime.vllm_server.package_version",
-                side_effect=lambda name: "0.23.0" if name == "vllm" else "0.23.0.post1"):
+                return_value="0.30.0"):
             install_async_routes()
             getattr(serve, "register_vllm_serve_api_routers")(app)
         routes = {call.args[0]: call.args[1] for call in app.add_api_route.call_args_list}

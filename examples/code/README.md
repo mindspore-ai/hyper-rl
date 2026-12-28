@@ -66,7 +66,7 @@ Training configuration must point to reviewed prepared files; the candidate dire
 Use `swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/sandboxfusion-python:v2-arm64`.
 Pull and verify the image following [image download and verification](../../docker/README.md#sandboxfusion-image-for-single-turn-code).
 It uses an independent Python slim environment, without inheriting the training base layer.
-The training image is `swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/hyper-rl:v0.23.0.post1-code-agent-arm64`; run them separately.
+The training image is `hyper-rl:0.30.0-a2`; run them separately.
 Do not mount training source, weights, data, or the Docker socket into the sandbox.
 
 This launch method targets Docker 18 / cgroup v1. Docker 18 lacks `--cgroupns`,
@@ -160,5 +160,5 @@ This configuration uses dense Qwen3, TP2/DP2, and colocated native vLLM. Checkpo
 so both `evaluation.enabled` and `train.checkpoint.save_final` are enabled; model and optimizer states are saved at the end.
 Before launch, verify total training/rollout device occupancy and ensure `runtime_version` matches the actual sandbox image.
 Acceptance checks finite loss/gradients, actual parameter updates, increasing policy versions, and resampling after updates.
-See [feature and validation documentation](../../docs/moe_code_agent.md#system-tests) for ST entry points and boundaries.
+See [feature and validation documentation](../../.jenkins/README.md#3-门禁触发与测试命令) for ST entry points and boundaries.
 If reusing the same questions for train/validation to check execution quickly, record the overlap explicitly and do not report independent generalization evaluation.

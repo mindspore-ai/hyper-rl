@@ -22,11 +22,23 @@ script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 rl_source_root=$(cd -- "${script_dir}/.." && pwd)
 rl_install_dir=$(mktemp -d /tmp/hyper-rl-install.XXXXXX)
 cp "${rl_source_root}/pyproject.toml" "${rl_install_dir}/"
-cp "${rl_source_root}/requirements.txt" "${rl_install_dir}/"
+cp "${rl_source_root}/requirements.txt" "${rl_source_root}/MANIFEST.in" "${rl_install_dir}/"
 cp -r "${rl_source_root}/hyper_rl" "${rl_install_dir}/hyper_rl"
-python -m pip install --no-index --no-deps --find-links "${rl_source_root}/.artifacts" "hyper_parallel==1.2.0.dev20261128+gcb2dabb5"
+python -m pip install --no-index --find-links "${rl_source_root}/.artifacts" -r "${rl_source_root}/requirements.txt"
 python -m pip install --no-deps --no-build-isolation "${rl_install_dir}"
-python -m pip check
+# The A5 base has contradictory upstream requirements. Match exactly the two
+# overrides pinned in pyproject.toml, and surface any other dependency failure.
+if ! report=$(python -m pip check); then
+    printf '%s\n' "$report" >&2
+    [[ ${HYPER_RL_DEVICE:-} == a5 && -n "$report" ]] || exit 1
+    while IFS= read -r error; do
+        case "$error" in
+            "vllm-ascend 0.30.0 has requirement fastapi<0.124.0, but you have fastapi 0.136.0.") ;;
+            "vllm 0.30.0+empty has requirement opencv-python-headless>=4.13.0, but you have opencv-python-headless 4.11.0.86.") ;;
+            *) exit 1 ;;
+        esac
+    done <<< "$report"
+fi
 python - <<'PYTHON'
 from importlib.metadata import entry_points
 

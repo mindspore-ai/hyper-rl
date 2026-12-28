@@ -2,39 +2,130 @@
 
 [English](README.md) | **简体中文**
 
-ARM64 的普通 RL、MoE R3、Codex Agent、DeepSeek Harness 及 Qwen3.5/3.8 controller 统一使用
-`swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/hyper-rl:v0.23.0.post1-code-agent-arm64`。
-GSM8K 启动脚本、Search-R1 的训练容器、RL 系统测试均默认使用此镜像，仍保留显式镜像覆盖接口。
+## 从华为云拉取镜像
 
-## 下载与校验
+在 Linux ARM64 主机上安装 Docker 和匹配的 Ascend 驱动。用 `npu-smi info` 确认设备型号和空闲卡。
+镜像已安装 HyperParallel、Hyper-RL、vLLM 插件和相应的算子补丁。使用发布镜像时可跳过源码构建和 wheel 安装。
 
-镜像公开可读，无需登录：
+| 硬件 | 本地镜像 | 使用场景 |
+| --- | --- | --- |
+| Ascend 910B | `hyper-rl:0.30.0-a2` | Qwen3 原生与统一执行、Agent controller、Search-R1、SWE 与代码训练 |
+| Ascend 950 | `hyper-rl:0.30.0-a5` | [DeepSeek-V4.1 BF16 训推一致性](../hyper_rl/unified_execution/models/deepseek_v41/README.md) |
+
+在同一个 Bash 终端中操作。Ascend 950 使用 `DEVICE=a5`，Ascend 910B 使用 `DEVICE=a2`。
+本版本使用 HyperParallel `55584f6d`。Qwen3 多卡非 SP 训练依赖该版本的 PIK 梯度求和。升级代码时请重新拉取镜像，并用下面的命令更新启动器使用的本地短标签。
 
 ```bash
-image=swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/hyper-rl:v0.23.0.post1-code-agent-arm64
-docker pull "${image}"
-docker image inspect --format '{{.Id}} {{index .RepoDigests 0}} {{.Os}}/{{.Architecture}}' "${image}"
+DEVICE=a5
+REGISTRY=swr.cn-east-3.myhuaweicloud.com
+IMAGE="hyper-rl:0.30.0-$DEVICE"
+REMOTE="$REGISTRY/huawei-hyper-rl/${IMAGE}-hp55584f6d"
+docker pull "$REMOTE" && \
+  docker image inspect --format '{{.Id}} {{.Architecture}} {{.RepoDigests}}' "$REMOTE" && \
+  docker tag "$REMOTE" "$IMAGE"
 ```
 
-| 项目            | 值                                                                                                                  |
-| --------------- | ------------------------------------------------------------------------------------------------------------------- |
-| 平台            | `linux/arm64`，Ascend NPU                                                                                         |
-| Manifest digest | `sha256:0d1e8af0cbc8eb558497958b827260fa6d9a635fc20e4ec74916587b0348731d`                                         |
-| Image ID        | `sha256:9d796c354631648532be7c5c775860dab3653359fd249423f074abf35341a2e1`                                         |
-| 大小            | 展开约 18.9 GB，压缩层合计约 7.25 GB                                                                                  |
-| 训练与推理      | Torch `2.10.0+cpu`、torch-npu `2.10.0.post4`、CANN `9.1`、Transformers `5.5.4`、vLLM `0.23.0+empty`、vLLM-Ascend `0.23.0.post1` |
-| 数值一致性依赖  | `batch_invariant_ops==1.0.0`、`flash-attn-npu==0.2.0b1`                                                         |
-| Agent           | Codex CLI`0.152.1`；DeepSeek Harness SDK/runtime `0.1.1rc1`                                                     |
+检查架构为 `arm64`，并将输出的 `RepoDigests` 与下表对照。收到权限错误时，使用有读取权限的账号执行 `docker login "$REGISTRY"`，按提示输入 SWR 凭据后重试。
 
-Codex 使用独立二进制包，无需 Node.js。DeepSeek 指 Agent harness，不表示新增模型支持。
-检查 Agent 依赖：
+| SWR 标签 | 清单摘要 |
+| --- | --- |
+| `0.30.0-a2-hp55584f6d` | `sha256:90412f548122caab8ea4e03e5c9fc3b03d3c26ae61706e9346114ca5c10d40ba` |
+| `0.30.0-a5-hp55584f6d` | `sha256:2fcc0635a0aeb892cd08928bcf2a6cb498874547231a6a47ec209b06d16ae418` |
+
+## 双卡运行与验收
+
+从匹配本版本的 Hyper-RL 仓库根目录运行。示例在 0、1 号卡上运行两步同步 GRPO。请在整个运行期间为该作业预留这两张卡。模型与数据需自行准备，按实际位置调整宿主目录。
+
+- 两端都需要 `../data/gsm8k/{train,test}.parquet`，格式见 [GSM8K](../examples/gsm8k/README.zh.md)。
+- A2 需要 `../models/Qwen3-4B/` 下的完整权重和 tokenizer，见 [Qwen3 配方](../examples/consistency/README.md#qwen3-4b)。
+- A5 需要 `../models/ds41-hp/` 和 `../models/ds41-hp-paged/`。按 [DS4.1 手册](../hyper_rl/unified_execution/models/deepseek_v41/README.md#模型目录与配方)准备裁剪的 BF16 模型，确保分页权重链接和 Engram 路径在容器的 `/models` 下可访问。
+
+以下示例使用特权容器，仅在已获授权的专用主机运行。保留镜像入口以加载 CANN、Hyper-Multicore 和 A5 Indexer。
+训练端口段为 `62400-62550`，推理端口段为 `62600-62799`。回环主机名映射供本机权重发布使用。
+
+- A2 使用隔离网络。
+- A5 使用宿主网络。MegaMoE 的 SHMEM 初始化需要运行中的非回环网卡，`lo` 会导致 `SHMEM bootstrap failed`。示例选取默认 IPv4 路由对应的网卡。若有多张网卡或没有默认路由，请用 `ip -br -4 addr show up` 检查并提前设置 `SHMEM_UID_SOCK_IFNAME`。vLLM 服务仍绑定 `127.0.0.1`。
+
+A5 示例在结果目录生成 `ds41-2npu.yaml`，为每个推理 worker 固定 2 GiB KV 缓存。共卡时其他进程释放显存可能干扰 vLLM 的自动估算。显式设置 `kv_cache_memory_bytes` 后，KV 容量以该值为准。这个预算仅用于四层裁剪模型的短序列验收，增加层数、序列长度或并发前应重新评估。
 
 ```bash
-docker run --rm "${image}" /bin/bash -lc '
-set -e
-codex --version
-python -c "import deepseek_harness; from importlib.metadata import version; print(version(\"deepseek-harness-sdk\"))"
-'
+MODELS=$(realpath ../models)
+GSM8K=$(realpath ../data/gsm8k)
+RESULTS=$(mktemp -d "$PWD/../results-$DEVICE-XXXXXX")
+echo "$RESULTS"
+(
+set -eo pipefail
+npu-smi info
+if [[ $DEVICE == a5 ]]; then
+    nic=${SHMEM_UID_SOCK_IFNAME:-$(ip -4 route show default | awk '{for (i=1; i<NF; i++) if ($i=="dev") {print $(i+1); exit}}')}
+    if [[ -z $nic || $nic == lo ]] || ! ip -o -4 addr show up dev "$nic" scope global | grep -q 'inet '; then
+        echo "Set SHMEM_UID_SOCK_IFNAME to an active IPv4 interface" >&2
+        exit 1
+    fi
+    network=(--network host --add-host "$(hostname):127.0.0.1" -e "SHMEM_UID_SOCK_IFNAME=$nic")
+else
+    network=(--network none --hostname hyper-rl --add-host hyper-rl:127.0.0.1)
+fi
+docker run --rm -i --privileged --shm-size=64g \
+  "${network[@]}" \
+  -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
+  -v /usr/local/dcmi:/usr/local/dcmi:ro \
+  -v "$PWD:/workspace:ro" -w /workspace \
+  -v "$MODELS:/models:ro" -v "$GSM8K:/data/gsm8k:ro" -v "$RESULTS:/results" \
+  -e ASCEND_RT_VISIBLE_DEVICES=0,1 -e HCCL_DETERMINISTIC=true -e HCCL_BUFFSIZE=384 \
+  -e HCCL_IF_BASE_PORT=62400 -e HCCL_NPU_SOCKET_PORT_RANGE=62400-62550 \
+  -e HCCL_SOCKET_IFNAME=lo -e GLOO_SOCKET_IFNAME=lo \
+  -e VLLM_HOST_IP=127.0.0.1 -e VLLM_WORKER_MULTIPROC_METHOD=spawn \
+  -e OMP_NUM_THREADS=4 -e MAX_JOBS=4 -e PYTHONDONTWRITEBYTECODE=1 \
+  -e HF_HUB_OFFLINE=1 -e VLLM_NO_USAGE_STATS=1 \
+  "$IMAGE" bash -s <<'RL'
+set -eo pipefail
+export PYTHONPATH="/workspace${PYTHONPATH:+:$PYTHONPATH}"
+getent hosts "$(hostname)"
+python -c 'import torch, torch_npu, hyper_rl; print(hyper_rl.__file__, torch.npu.get_device_name(0), torch.npu.device_count())'
+if [[ $HYPER_RL_DEVICE == a5 ]]; then
+    recipe=/results/ds41-2npu.yaml
+    sed '/^    gpu_memory_utilization:/a\    kv_cache_memory_bytes: 2147483648' \
+      examples/gsm8k/configs/deepseek_v41_unified_2npu.yaml > "$recipe"
+else
+    recipe=examples/consistency/configs/qwen3_4b_rl.yaml
+fi
+torchrun --standalone --local-addr=127.0.0.1 --nproc-per-node=2 \
+  examples/consistency/scripts/run_consistency.py "$recipe" \
+  --train.max_steps=2 --audit-actions --report /results/run/consistency.json
+RL
+)
+```
+
+检查容器退出码为 0，并在宿主机查看 `$RESULTS/run/consistency.json`。应有 `passed: true`、`completed_steps: 2`，每步 `audited_actions > 0` 且 `bit_mismatches: 0`。
+常规训练可将最后的验收命令换为 `torchrun --standalone --nproc-per-node=2 scripts/train_rl.py "$recipe"`。更多拓扑见[统一执行指南](../hyper_rl/unified_execution/README.md#选择配方)。
+
+如 vLLM 报 `Error in memory profiling` 且测量结束时的空闲显存多于初始值，先用 `npu-smi info` 核实是否有其他作业在占用或释放显存。待设备空闲后重新启动容器。
+
+## 从源码构建镜像（可选）
+
+两种 ARM64 设备共用一份 [Dockerfile](Dockerfile)。
+两端使用 Python 3.12、CANN 9.2.1、PyTorch 2.10.0、torch-npu 2.10.0.post7、Transformers 5.14.1 和 vLLM / vLLM-Ascend 0.30.0。
+构建时安装 Hyper-RL 插件并应用 [vLLM 停服补丁](../hyper_rl/unified_execution/README.md#vllm-停服顺序)。
+
+在仓库根目录按目标设备分别构建。先准备对应的基底镜像，已有同一镜像的本地副本时可通过 `--build-arg BASE_IMAGE=...` 指定。
+仓库[自带的三个 wheel](../.artifacts/manifest.json)提供 HyperParallel、OmegaConf 和 ANTLR。
+将以下额外 wheel 放在构建目录的 `.artifacts/runtime/` 下。该目录由 Git 忽略，每次只放目标设备所需的制品。
+
+- 两种设备都需要 `peft==0.21.2` 和 `accelerate==1.12.0`。
+- A2 源码构建需要 Dockerfile 固定的 0.30 基底。本次使用本地缓存的镜像 ID `f139fa4776cf`。请另行准备 [Ascend 910 V4 wheel](README.md#构建-v4-补丁-wheel)。镜像包含 Codex CLI 0.152.1 和 DeepSeek Harness SDK/runtime 0.1.1rc1。
+- A5 需要已包含 Host 库和 arch35 内核的 [Hyper-Multicore 补丁 wheel](../hyper_rl/unified_execution/models/deepseek_v41/README.md#950-megagate)，以及[离线依赖](../docs/installation.md#ascend-950-wheels)。Indexer BF16 内核由 CANN 开发库在镜像内编译。
+
+构建时会校验目标设备算子 wheel 的 SHA-256。自行编译并验证后，可通过 `--build-arg OP_WHEEL_SHA256=...` 指定已核验的摘要。
+
+```bash
+# A2
+docker build --network none -f docker/Dockerfile -t hyper-rl:0.30.0-a2 .
+
+# A5
+docker build --network none -f docker/Dockerfile --build-arg DEVICE=a5 \
+  --build-arg BASE_IMAGE=quay.io/ascend/vllm-ascend@sha256:5d6ce41217e2b8010f77efa7cb3fe7c364ab93ce435a70a8f0e839db0b9e24f8 \
+  -t hyper-rl:0.30.0-a5 .
 ```
 
 ## Search-R1 的独立 Codex 候选容器
@@ -44,7 +135,7 @@ python -c "import deepseek_harness; from importlib.metadata import version; prin
 该标签是本地构建产物，不是已发布的镜像地址。在候选执行宿主构建：
 
 ```bash
-docker build --network host -f docker/Dockerfile.codex \
+docker build --network host -f docker/Dockerfile.codex --build-arg AGENT_IMAGE=hyper-rl:0.30.0-a2 \
   -t hyper-rl-codex:0.152.1-arm64 docker
 ```
 
@@ -111,47 +202,15 @@ docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}} {{json .RepoDig
 真实 ST 覆盖正确/错误答案、异常、超时、输出限制、候选权限/依赖/网络及跨请求文件隔离；
 普通 CPU UT 不启动服务。更换沙箱镜像无需重新执行 NPU 训练即可验证此执行合同。
 
-## 宿主要求
-
-以下要求针对训练容器；沙箱的隔离权限与 cgroup 条件见上述 code 部署说明。
-
-- Linux ARM64、Docker、兼容的 Ascend NPU driver；`npu-smi info` 正常。
-- 按运行场景准备空闲、健康的 NPU，模型和数据目录，以及至少 30 GB Docker 可用空间。
-- 使用匹配的仓库源码；代码、模型、数据和结果由启动脚本挂载，不打入此镜像。
-
-容器入口加载 CANN，启动脚本调用 `docker/install_runtime.sh` 安装 RL 包并注册 vLLM 插件。
-手动 `docker exec` 或覆盖 `PYTHONPATH` 后，须在启动模型的同一 shell 中重新执行
-`source /usr/local/Ascend/ascend-toolkit/set_env.sh`，保留 CANN Python 路径，确保 `import acl` 可用。
-GSM8K 八卡启动器会在容器内配置 native vLLM-Ascend 0.23 运行环境。
-具体运行步骤见 [Hyper-RL README](../README.zh.md)，系统测试见 [ST 指南](../README.zh.md#系统测试)。
-需要自定义镜像时，保留各启动脚本的 `HYPER_*_IMAGE` 和测试的 `RL_ST_*_IMAGE` 覆盖方式。
-
 ## 仓库型 Code Agent 与 Qwen3.5 家族
 
-ARM64 controller 使用上文的统一镜像，身份及版本以 [下载与校验](#下载与校验)为准。
-Install the pinned Hyper wheel and register the RL plugin with `bash docker/install_runtime.sh`; verify wheel and source import paths.
-远端 amd64 任务机的 CLI/仓库镜像仍按 [SWE-Smith 说明](../examples/swe_smith/README.zh.md#镜像准备与身份) 单独准备。
-SWE-Smith 候选和 grader 仍使用按仓库任务准备的专用镜像，不用统一训练镜像替代其项目依赖。
-
-9B、27B 的 controller 基于官方 `quay.io/ascend/vllm-ascend:v0.23.0.post1`，
-`Dockerfile.qwen3_8` 是仅加入固定 Codex CLI 的最小叠层入口；发布版本还包含已准备的 RL 依赖，复用官方推理栈。
-已验收运行环境为 Torch 2.10.0+cpu、torch-npu 2.10.0.post4、CANN 9.1、
-Transformers 5.5.4、vLLM 0.23.0、vLLM-Ascend 0.23.0.post1、Codex CLI 0.152.1；
-SWE-Smith 不依赖 SWE-bench evaluator。当前推理使用 native-vLLM，部署要求见
-[推理运行说明](../docs/vllm_rollout.zh.md)。
-
-[SWE-Smith Dockerfile](../examples/swe_smith/Dockerfile) 为选中仓库的固定任务镜像加入 CLI 和独立 Python stdlib。
-任务镜像与 CLI 必须匹配宿主架构；`prepare_images.py` 默认不拉取缺失镜像。可信 controller 持有 Docker 客户端及 socket，候选与 grader
-无网络、无 NPU、无 socket，使用同一固定镜像。宿主 Docker 客户端可能还需 `libltdl.so.7`。
-
-模型、任务数据、逐任务镜像清单和结果目录均由运行配置指定。
-Install the pinned Hyper wheel and register the RL plugin with `bash docker/install_runtime.sh`; verify wheel and source import paths.
+9B 和 27B 任务使用 A2 controller 镜像。SWE-Smith 候选和 grader 继续按仓库任务使用专用镜像。
+启动前核对工具版本、模型挂载和任务镜像清单。
 
 非特权 NPU controller 映射所需 `davinci`、`davinci_manager`、`devmm_svm` 和 `hisi_hdc`，
 只读挂载驱动；用户须有设备及 socket 的属组权限、匹配 UID 的用户记录和可写家目录/缓存。
 同时核对 CANN 和算子目录读取权限。`ASCEND_RT_VISIBLE_DEVICES` 使用容器内枚举编号；
 例如只映射四张物理卡时，容器内编号为 0–3。启动前用同一用户核验小算子及实际占卡。
-当前 v0.23 镜像中，`ASCEND_RT_VISIBLE_DEVICES` 应按编号升序指定；非升序列表可能被识别为零设备。
 模型加载前核对 `torch.npu.device_count()` 与计划卡数一致，避免设备发现失败后意外构建 CPU 网格。
 
 候选和 grader 的 `pids_limit` 使用 1024，为 CLI 与 pytest 线程留出空间。

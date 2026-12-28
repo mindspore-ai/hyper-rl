@@ -20,19 +20,14 @@ from importlib.metadata import version as package_version
 
 from hyper_rl.weight_sync.vllm_worker import install_vllm_weight_sync_hooks
 from hyper_rl.tool_protocol.protocol import install_tool_evidence
-from hyper_rl.rollout.sampler import install_partial_prefill_rng_fix
-from hyper_rl.unified_execution.models import model_families
+from hyper_rl.unified_execution.models import model_families, resolve_runtime_symbol
 
-_SUPPORTED_RUNTIMES = {
-    ("0.22.1", "0.22.1rc1"),
-    ("0.23.0", "0.23.0.post1"),
-    ("0.30.0", "0.30.0"),
-}
+_RUNTIME = ("0.30.0", "0.30.0")
 _LOGGER = logging.getLogger(__name__)
 
 
 def install_runtime_hooks() -> None:
-    """Install version-checked native weight, sampling and Agent hooks."""
+    """Install version-checked weight and Agent hooks."""
     if os.environ.get("HYPER_RL_CONSISTENCY_PROFILE") is not None:
         raise ValueError("HYPER_RL_CONSISTENCY_PROFILE was removed; use native-vLLM")
     if os.environ.get("HYPER_RL_ASYNC_TRAINING") == "1":
@@ -48,6 +43,9 @@ def install_runtime_hooks() -> None:
         # vLLM is optional in training/configuration-only processes.
         from vllm import ModelRegistry  # pylint: disable=C0415
         for family in model_families():
+            if family.checkpoint_registration:
+                resolve_runtime_symbol(family.checkpoint_registration)(ModelRegistry)
+                continue
             architecture = family.vllm_architecture
             ModelRegistry.register_model(
                 architecture, f"hyper_rl.unified_execution.vllm.entrypoints:{architecture}",
@@ -57,12 +55,10 @@ def install_runtime_hooks() -> None:
         ascend = package_version("vllm-ascend").split("+", maxsplit=1)[0]
     except PackageNotFoundError:
         return
-    if (installed, ascend) not in _SUPPORTED_RUNTIMES:
+    if (installed, ascend) != _RUNTIME:
         raise ValueError(f"Unsupported native worker lifecycle versions: {installed}/{ascend}")
     install_vllm_weight_sync_hooks(private_lifecycle=True)
     install_tool_evidence()
-    if installed == "0.23.0":
-        install_partial_prefill_rng_fix()
 
 
 if __name__ in ("__main__", "__mp_main__"):

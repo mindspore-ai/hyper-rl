@@ -21,17 +21,28 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from hyper_rl.unified_execution.execution_plan import EXPERTS_TARGET, ROLLOUT_EXPERTS_TARGET
-from hyper_rl.unified_execution.vllm.model_builder import build_inference_model
-from hyper_rl.unified_execution.training.grouped_experts import bind_native_unpermute
-from hyper_rl.unified_execution.vllm.moe.grouped_experts import (
+from hyper_rl.unified_execution.execution_plan import EXPERTS_TARGET
+from hyper_rl.unified_execution.models import get_model_family, resolve_runtime_symbol
+from hyper_rl.unified_execution.models.qwen3.all_gather import AllGather
+from hyper_rl.unified_execution.models.qwen3.builder import build_inference_model
+from hyper_rl.unified_execution.models.qwen3.moe import (
     RolloutEPGroupedExperts, build_rollout_experts, register_expert_backend,
 )
-from hyper_rl.unified_execution.vllm.moe.fused_experts import AscendFusedExpertsBackend
+from hyper_rl.unified_execution.models.qwen3.registration import ROLLOUT_EXPERTS_TARGET
+from hyper_rl.unified_execution.modules.grouped_experts import bind_native_unpermute
+from hyper_rl.unified_execution.ops.moe.collectives import check_replica_group, expert_source_ranks, return_slots
 
 
 class TestUnifiedEP(unittest.TestCase):
     """Reject transport drift and compare dynamic routing with independent derivatives."""
+
+    def test_registered_expert_factory_and_forward(self) -> None:
+        """The inference plan and structural audit must resolve the same HP expert implementation."""
+        family = get_model_family("qwen3_moe")
+        self.assertIs(resolve_runtime_symbol(ROLLOUT_EXPERTS_TARGET), build_rollout_experts)
+        self.assertIs(resolve_runtime_symbol(family.rollout_expert_class), RolloutEPGroupedExperts)
+        self.assertIsNone(get_model_family("qwen3").rollout_expert_class)
+        self.assertIsNone(get_model_family("deepseek_v41").rollout_expert_class)
 
     def test_inference_builder_binds_role_without_mutating_shared_plan(self) -> None:
         """Worker adaptation must not change the serialized Actor plan or EP1 model."""
@@ -39,7 +50,7 @@ class TestUnifiedEP(unittest.TestCase):
                  "implementation": {"_target_": EXPERTS_TARGET}}}
         model_class = Mock()
         context = SimpleNamespace(ep_size=2, sequence_parallel=True, mesh_context=object())
-        scope = "hyper_rl.unified_execution.vllm.model_builder"
+        scope = "hyper_rl.unified_execution.models.qwen3.builder"
         with patch(scope + ".resolve_runtime_symbol", return_value=model_class), \
                 patch(scope + ".normalized_compute_setup") as setup:
             build_inference_model(SimpleNamespace(model_type="qwen3_moe"), [entry], parallel_context=context)
@@ -85,6 +96,35 @@ class TestUnifiedEP(unittest.TestCase):
         self.assertEqual(values.grad.dtype, values.dtype)
         self.assertEqual(weights.grad.dtype, weights.dtype)
 
+    def test_shared_ffn_preserves_hp_activation_and_live_projections(self) -> None:
+        """Check the real HP callback against a different layer's projections at a BF16 rounding boundary."""
+        from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import GroupedExpertsConfig
+
+        policy = GroupedExpertsConfig(1, 1, 1, routing_weight_mode="output", num_layers=2)
+        layers = torch.nn.ModuleList([RolloutEPGroupedExperts(config=policy).bfloat16() for _ in range(2)])
+        group = object()
+        for layer in layers:
+            layer.ep_group = group
+        registry = SimpleNamespace(static_forward_context={})
+        config = SimpleNamespace(compilation_config=registry)
+        target = "hyper_rl.unified_execution.models.qwen3.moe.AllGather"
+        with torch.no_grad(), patch(target) as factory:
+            factory.return_value.local_count = 1
+            register_expert_backend(layers, config, None, "decoder", "all_gather_rs")
+            backend, compute = factory.call_args.args[-2:]
+            self.assertEqual(backend, "all_gather_rs")
+            self.assertEqual(compute, layers[0].compute_experts)
+            layers[0].gate_up_proj.zero_()
+            layer = layers[1]
+            layer.gate_up_proj.copy_(torch.tensor([[[0.6171875], [1.828125]]]))
+            layer.down_proj.fill_(1.)
+            hidden = torch.ones(1, 1, dtype=torch.bfloat16)
+            result = compute(hidden, torch.tensor([1]), layer.gate_up_proj, layer.down_proj)
+            gate, up = layer.gate_up_proj.flatten()
+            self.assertEqual(result.item(), (torch.nn.functional.silu(gate) * up).item())
+            fused = (torch.nn.functional.silu(gate.float()) * up.float()).bfloat16()
+            self.assertNotEqual(result.item(), fused.item())
+
     def test_graph_reads_each_layers_live_weights(self) -> None:
         """One backend serves both layers; a replay reads the latest published values."""
         from torch.fx.experimental.proxy_tensor import make_fx
@@ -94,26 +134,33 @@ class TestUnifiedEP(unittest.TestCase):
         config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=registry))
         context = SimpleNamespace(get_forward_context=lambda: SimpleNamespace(no_compile_layers=registry))
         topology = SimpleNamespace(mesh_context=SimpleNamespace(fsdp_moe_mesh={"ep": Mock()}))
-        expert_config = GroupedExpertsConfig(2, 4, 3, num_layers=1)
+        expert_config = GroupedExpertsConfig(2, 4, 3, routing_weight_mode="output", num_layers=1)
         layers = torch.nn.ModuleList([RolloutEPGroupedExperts(config=expert_config) for _ in range(2)])
         states = torch.zeros(1, 4)
         ids, weights = torch.zeros(1, 1, dtype=torch.long), torch.ones(1, 1)
 
         def compute(states, counts, gate_up, down):
-            self.assertTrue(gate_up.is_contiguous() and down.is_contiguous())
+            self.assertTrue(gate_up.transpose(-2, -1).is_contiguous() and down.transpose(-2, -1).is_contiguous())
             return states + gate_up[0, 0, 0]
 
         def unpermute(slots, inverse, weights):
             routes = slots[inverse.long()].reshape(*weights.shape, -1)
             return (routes * weights.unsqueeze(-1)).sum(dim=1)
 
-        backend = Mock(local_count=2)
+        backend = AllGather.__new__(AllGather)
+        torch.nn.Module.__init__(backend)
+        backend.layout = SimpleNamespace(top_k=1, hidden_size=4)
+        backend.limit = None
+        backend.local_count = 2
+        backend.token_dispatch = Mock()
+        backend.compute_experts = Mock()
+        backend.token_combine = Mock()
         backend.token_dispatch.side_effect = lambda x, ids: (x, None, ids, None, len(x))
         backend.compute_experts.side_effect = compute
         backend.token_combine.side_effect = lambda x, *_: x.unsqueeze(1)
         with patch.dict("sys.modules", {"vllm.forward_context": context}), patch(
-            "hyper_rl.unified_execution.vllm.moe.grouped_experts.AscendFusedExpertsBackend", return_value=backend
-        ), patch("hyper_rl.unified_execution.vllm.moe.grouped_experts.moe_token_unpermute",
+            "hyper_rl.unified_execution.models.qwen3.moe.AllGather", return_value=backend
+        ), patch("hyper_rl.unified_execution.models.qwen3.all_gather.moe_token_unpermute",
                  side_effect=unpermute), torch.no_grad():
             mesh = Mock()
             for layer in layers:
@@ -129,13 +176,58 @@ class TestUnifiedEP(unittest.TestCase):
 class TestNativeExpertLayout(unittest.TestCase):
     """Cover sparse shard ownership and the distinction between rows and replicas."""
 
+    def test_replica_order(self) -> None:
+        """Only consecutive whole TP groups have the required source-major EP ordering."""
+        owners = list(range(8, 16))
+        for rank in owners:
+            sources = expert_source_ranks(owners, list(range(16)), 2, False, rank)
+            replicas = [rank // 2 * 2, rank // 2 * 2 + 1]
+            check_replica_group(owners, sources, replicas, rank)
+            with self.assertRaises(ValueError):
+                check_replica_group(owners, sources, replicas[::-1], rank)
+            with self.assertRaises(ValueError):
+                check_replica_group(owners, owners, replicas, rank)
+        self.assertEqual(expert_source_ranks(owners, list(range(16)), 2, True, 9), owners)
+
+    def test_return_shards_preserve_slot_bits(self) -> None:
+        """A TP lane receives exactly its shard, then restores only its source's TopK payload."""
+        ep, tp = Mock(), Mock()
+        tp.size.return_value = 2
+        bucket = 3
+        original = torch.arange(72).reshape(6, 3, 4).to(torch.bfloat16)
+        original[3, 0, 0] = -0.0
+        original[1, 0, 1] = -2.0
+        bits = original.view(torch.int16)
+        shards = bits.flatten().chunk(4)
+        for rank in range(4):
+            source = rank // 2
+
+            def scatter(dst, src, *, group):
+                self.assertIs(group, ep)
+                self.assertEqual(src.dtype, torch.int16)
+                self.assertEqual(src.shape, (72,))
+                dst.copy_(shards[rank])
+
+            def gather(dst, src, *, group):
+                self.assertIs(group, tp)
+                self.assertTrue(torch.equal(src.view(torch.int16), shards[rank]))
+                self.assertEqual(dst.numel(), 36)
+                dst.view(torch.int16).copy_(bits.chunk(2)[source].flatten())
+
+            with patch("torch.distributed.reduce_scatter_tensor", side_effect=scatter), patch(
+                "torch.distributed.all_gather_into_tensor", side_effect=gather
+            ), patch("torch.distributed.all_reduce") as all_reduce:
+                local = return_slots(original, bucket, source, ep, sharded=False, replicas=tp)
+                self.assertTrue(torch.equal(local.view(torch.int16), bits.chunk(2)[source]))
+                all_reduce.assert_not_called()
+
     def test_source_exchange_preserves_bits_and_pads_after_sp(self):
         """Source-row packets preserve integer IDs and zero padding on partial and empty ranks."""
-        native = Mock(spec=AscendFusedExpertsBackend)
+        native = Mock(spec=AllGather)
         native.common_source_rows = False
         native.dp_size, native.sp_size, native.source_count = 2, 2, 2
         native.source_group = object()
-        native.config = SimpleNamespace(num_experts=513)
+        native.layout = SimpleNamespace(num_experts=513)
         context = SimpleNamespace(dp_metadata=SimpleNamespace(num_tokens_across_dp_cpu=torch.tensor([3, 5])))
         states = torch.tensor([[-0., 1.], [2., -3.]], dtype=torch.bfloat16)
         ids = torch.tensor([[511, 1], [256, 17]], dtype=torch.int32)
@@ -146,7 +238,7 @@ class TestNativeExpertLayout(unittest.TestCase):
 
         with patch("torch.distributed.all_gather_into_tensor", side_effect=gather):
             for rows in (2, 0):
-                values, routes, bucket = AscendFusedExpertsBackend._gather_source_rows(
+                values, routes, bucket = AllGather._gather_source_rows(
                     native, states[:rows], ids[:rows], context,
                 )
                 self.assertEqual(bucket, 3)

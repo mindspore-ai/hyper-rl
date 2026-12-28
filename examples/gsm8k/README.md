@@ -4,9 +4,13 @@
 
 Use the paired native and unified runs to compare GSM8K reward, step time and rollout throughput with full models. To check sampled-token log-probability equality after an operator or parallelism change, use the [two-step consistency checks](../consistency/README.md).
 
-<a id="deepseek-v4-1-parallel"></a>
-
 ## DeepSeek V4.1 single-node tests
+
+For **A5 BF16 training and rollout parity**, use the 2, 4 or 8 device recipes in the [Ascend 950 guide](../../hyper_rl/unified_execution/models/deepseek_v41/README.md). The following tests exercise native rollout.
+
+The launcher sets `train.world_size` from training DP, TP and CP. Dense sharding defaults to training DP.
+Set `DP_SHARD_SIZE` to change storage independently. For example, DP2 TP1 CP4 allows `DP_SHARD_SIZE=8`
+without changing prompt counts. See [compute and storage meshes](../../docs/architecture.md#compute-and-storage-meshes).
 
 Run from the repository root. With the project test dependencies installed, the following checks cover topology,
 packed sequences, reload and diagnostics without an NPU, checkpoints or data.
@@ -109,7 +113,7 @@ The tested checkpoints have two Engram heads and support rollout TP 1 or 2. EP d
 otherwise to the greatest common divisor of device and expert counts. The launcher uses the HF checkpoint's
 `engram_assets.json` or rebuilds it from the rollout configuration. For a separate file, export `ENGRAM_ASSETS` after the unset line.
 These runs used `compat` for cropped models. Native execution and full-scale training remain unverified.
-See the [Chinese guide](README.zh.md#deepseek-v4-1-parallel) for additional layouts and runtime options.
+See the [Chinese guide](README.zh.md#deepseek-v41-单机同步训推测试) for additional layouts and runtime options.
 
 ## 50-step training recipes
 
@@ -145,7 +149,7 @@ Run from the repository root. Each update uses 128 questions with 8 responses pe
 
 Start from the full RL-format GSM8K train/test parquet files (7,473/1,319 rows, with `prompt` and `extra_info`). The script samples 6,400/500 rows without replacement, initializes Python seed 42 independently for each split and preserves draw order. If the prepared files are already available, skip sampling and verify the digests below.
 
-~~~bash
+```bash
 example=examples/gsm8k
 export GSM8K_DATA=/absolute/path/to/gsm8k-6400-500
 source_data=/absolute/path/to/full-rl-format-gsm8k
@@ -153,49 +157,48 @@ mkdir -p "$GSM8K_DATA"
 docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
   -v "$PWD/$example/scripts:/scripts:ro" -v "$source_data:/source:ro" \
   -v "$GSM8K_DATA:/prepared" --entrypoint python \
-  swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/hyper-rl:v0.23.0.post1-code-agent-arm64 \
+  hyper-rl:0.30.0-a2 \
   /scripts/prepare_50step_data.py /source /prepared
-~~~
+```
 
 Verify the prepared splits on the host.
 
-~~~bash
+```bash
 (cd "$GSM8K_DATA" && sha256sum -c - <<'SHA256'
 c6042460fb5167bee9f972177c643ecb7f25c33333d77b852415d04cc0239670  train.parquet
 29e894be64353f5d4b2caa445be5b9e33d4e1dfd5c73a0bd337db247013ee29a  test.parquet
 SHA256
 )
-~~~
+```
 
 ### Launch on eight devices
 
 The full Qwen3-4B model uses FSDP8/TP1 for training and DP4 × TP2 for rollout. Both recipes use Actor-recomputed old log-probabilities, graph execution, prefix caching and chunked prefill. Unified also uses Level 3, PIK and V4 attention.
 
-Run the two commands sequentially on eight available NPUs. Give each run a new results directory. The recipes save every five steps. Allow about 540 GiB per run for ten checkpoints at the measured size of about 53 GiB each, plus space for logs. The launcher selects the image and installs the RL runtime from the mounted checkout. Unified requires the patched V4 wheel. [Wheel build script](../../docker/build_v4_wheel.sh) · [Runtime images](../../docker/README.md)
+Run the two commands sequentially on eight available NPUs. Give each run a new results directory. The recipes save every five steps. Allow about 540 GiB per run for ten checkpoints at the measured size of about 53 GiB each, plus space for logs. Both runs use the [A2 image](../../docker/README.md) with the patched V4 wheel.
 
-~~~bash
+```bash
 export GSM8K_MODEL=/absolute/path/to/Qwen3-4B
 runs=/absolute/path/to/results
 GSM8K_RESULTS="$runs/native" "$example/scripts/run_qwen3_4b_8npu.sh" native
 
-export V4_WHEEL=/absolute/path/to/flash_attn_npu-0.5.0+hpbi1-cp312-cp312-linux_aarch64.whl
 GSM8K_RESULTS="$runs/unified" "$example/scripts/run_qwen3_4b_8npu.sh" unified
-~~~
+```
 
-For offline installation, set `EXTRA_WHEELS` to a directory containing the wheels for `peft==0.21.2` and `accelerate==1.12.0`. Logs go to `$GSM8K_RESULTS/train.log`. The resolved configuration is in `checkpoints/effective_config.json`. Append `--train.max_steps=3` for a short smoke run.
+Logs go to `$GSM8K_RESULTS/train.log`. The resolved configuration is in `checkpoints/effective_config.json`. Append `--train.max_steps=3` for a short smoke run.
 
 ### Launch on sixteen devices
 
 Run sequentially from the repository root inside a container with Hyper-RL, vLLM-Ascend 0.30 and the required operators installed. The full Qwen3-30B-A3B model uses FSDP8/TP2/EP8 for training and DP8/TP2/EP16 for rollout. Both recipes use full decode graphs and up to 128 sequences per engine. The launcher creates a separate run directory under `GSM8K_RESULTS` for each invocation.
 
-~~~bash
+```bash
 export GSM8K_MODEL=/models/Qwen3-30B-A3B
 export GSM8K_DATA=/data/gsm8k-6400-500
 export GSM8K_RESULTS=/results
 runner=examples/gsm8k/scripts/run_qwen3_moe_16npu.sh
 bash "$runner" native 50
 bash "$runner" unified 50
-~~~
+```
 
 Use `2` in place of `50` for a smoke run. Native defaults to disabled router replay. Append `--train.router_replay.mode=R3` to the native command to enable it. Each run records sampled-token probability differences between Actor and rollout in `train.log`, launch metadata in `run-info.txt` and device samples in `resources.log`.
 
@@ -203,7 +206,7 @@ Use `2` in place of `50` for a smoke run. Native defaults to disabled router rep
 
 ### Qwen3-4B
 
-Both runs completed 50 single-turn GRPO updates on eight NPUs, using rule-based rewards and greedy evaluation on the same 500 questions. Native used vLLM 0.23 and Unified used vLLM 0.30.
+Both runs completed 50 single-turn GRPO updates on eight NPUs, using rule-based rewards and greedy evaluation on the same 500 questions. These historical runs used different inference stacks. Repeat both measurements on the shared 0.30 runtime.
 
 | Metric | Native | Unified |
 | --- | ---: | ---: |

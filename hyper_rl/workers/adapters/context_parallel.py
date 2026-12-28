@@ -60,10 +60,17 @@ def compute_cp_token_log_probs(model: Any, sequences: torch.Tensor, attention_ma
     return logits.float().log_softmax(-1).gather(-1, batch["labels"].unsqueeze(-1)).squeeze(-1)
 
 
-def slice_cp_targets(value: torch.Tensor, cp_mesh: Any, sequence_multiple: int) -> torch.Tensor:
+def padded_sequence_length(length: int, multiple: int, minimum: int = 1) -> int:
+    """Use the same global right padding for the forward inputs and all next-token targets."""
+    extent = max(length, minimum)
+    return extent + (-extent) % multiple
+
+
+def slice_cp_targets(value: torch.Tensor, cp_mesh: Any, sequence_multiple: int,
+                     minimum_length: int = 1) -> torch.Tensor:
     """Align a [B,S-1] target field with the padded CP input query interval."""
     length = value.shape[1] + 1
-    padded_length = length + (-length) % sequence_multiple
+    padded_length = padded_sequence_length(length, sequence_multiple, minimum_length)
     local_length = padded_length // cp_mesh.size()
     # The final next-token target and TP/SP/CP alignment rows carry zero loss.
     padded = functional.pad(value, (0, padded_length - value.shape[1]))

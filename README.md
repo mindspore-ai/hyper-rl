@@ -50,7 +50,7 @@ Clear extension boundaries with a reusable training pipeline.
 Organize training and sampling around Ascend computation, memory, and communication capabilities.
 
 - **FSDP training:** Reuse HyperParallel state sharding, prefetching, and compute-communication overlap with validated FSDP, TP, and EP combinations for dense and Qwen3-30B-A3B recipes. See [FSDP optimization](https://github.com/mindspore-ai/hyper-parallel/blob/cb2dabb516bcbbb8a46a6abf62f29cd1f0b3f08d/docs/guide/fsdp.md#fsdp-performance-optimization).
-- **Colocated and disjoint deployment:** Qwen3 dense supports shared or separate training/inference devices, publishing weights through NPU IPC or HCCL respectively. Colocated deployment releases and restores sampling resources by phase. MoE currently requires colocation; see [supported capabilities](#supported-capabilities).
+- **Colocated and disjoint deployment:** Qwen3 dense supports shared or separate training/inference devices, publishing weights through NPU IPC or HCCL respectively. Colocated deployment releases and restores sampling resources by phase. Qwen3-MoE requires colocation; see [supported capabilities](#supported-capabilities).
 - **Streaming weight synchronization:** native-vLLM uses full_gather, sending one bucket at a time over IPC/HCCL and releasing buffers after acknowledgment.
 
 The independent [HyperMulticore](https://github.com/mindspore-ai/hyper-multicore) package provides one-sided communication and multicore MoE compute-communication overlap as an optimization foundation. Hyper-RL integration and end-to-end benefits remain to be validated.
@@ -80,14 +80,19 @@ Task extensions, training orchestration, and the inference/parallel-training inf
 
 ## 📦 Installation
 
-Clone the standalone repository and use a compatible Linux ARM64 / Ascend runtime. The pinned HyperParallel wheel is included in `.artifacts/` for CPython 3.12; users do not need to build HyperParallel separately.
+Install Docker and a compatible Ascend driver on Linux ARM64. The Huawei Cloud SWR images include CANN, HyperParallel, vLLM and device-specific operators.
 
 ```bash
 git clone --branch master https://github.com/mindspore-ai/hyper-rl.git
 cd hyper-rl
 ```
 
-See [installation](docs/installation.md) and the [runtime image guide](docker/README.md) for dependencies, model/data mounts, and driver requirements.
+Choose the matching device in the [SWR image guide](docker/README.md#pull-from-huawei-cloud), pull the image and verify its digest.
+
+| Model | Image |
+| --- | --- |
+| DeepSeek-V4.1 BF16 · Ascend 950 | `swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/hyper-rl:0.30.0-a5-hp55584f6d` |
+| Qwen3 · Ascend 910B | `swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/hyper-rl:0.30.0-a2-hp55584f6d` |
 
 ---
 
@@ -96,7 +101,9 @@ See [installation](docs/installation.md) and the [runtime image guide](docker/RE
 
 ## 🚀 Quick Start
 
-Inside the prepared runtime container, run the eight-device Qwen3-4B recipe from the repository root. Replace the model and dataset paths with your mounted locations.
+Start with the [two-device check](docker/README.md#run-a-two-device-check) to mount the source, model and GSM8K data and verify the per-action scores.
+
+For eight-device Qwen3-4B training inside the A2 container, run the following from the repository root. Replace model and dataset paths with the mounted locations.
 
 ```bash
 bash docker/install_runtime.sh
@@ -126,7 +133,7 @@ Use `--train.max_steps=1` for a one-step smoke run. See the [GSM8K guide](exampl
 | Python code | [Code generation and grading](examples/code/README.md) |
 | SWE-Smith | [Repository agents](examples/swe_smith/README.md) |
 | OPD/MOPD | [Teacher-guided training](examples/distillation/README.md) |
-| Consistency | [Train/rollout probability checks](examples/consistency/README.md) |
+| Consistency | [Model recipes](hyper_rl/unified_execution/README.md) · [Numerical consistency and graph execution](hyper_rl/unified_execution/README.md#执行流程与代码入口) · [Qwen3 examples](examples/consistency/README.md) |
 
 ---
 
@@ -141,11 +148,11 @@ Support depends on the model, task, and deployment topology.
 | :--- | :--- |
 | Training | GRPO, GSPO, PPO, and single-node asynchronous GRPO |
 | Tasks | Math, tool-using agents, Python code, and SWE-Smith |
-| Models | Qwen3 dense/MoE and Qwen3.5-family text recipes |
+| Models | Qwen3 dense/MoE, Qwen3.5-family text recipes and DeepSeek-V4.1 BF16 on Ascend 950 |
 | Runtime | vLLM sampling, streaming weight synchronization, and checkpoint recovery |
 | Optional | Reward Model scoring and OPD/MOPD |
 
-MoE currently supports colocated GRPO. Multimodal and multi-node training remain planned.
+Qwen3-MoE uses colocated GRPO. [DeepSeek-V4.1 on Ascend 950](hyper_rl/unified_execution/models/deepseek_v41/README.md) supports single-node synchronous GRPO with colocated or disjoint devices. Multimodal and multi-node training remain planned.
 See the [examples](examples/) and [deployment guide](docs/vllm_rollout.md) for configurations and validation boundaries.
 
 ---

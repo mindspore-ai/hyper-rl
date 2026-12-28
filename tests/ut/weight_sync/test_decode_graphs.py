@@ -51,7 +51,7 @@ class TestDecodeGraphs(unittest.TestCase):
         }
         contexts.enter_context(patch.dict(sys.modules, modules))
         contexts.enter_context(patch.object(vllm_worker, "package_version", side_effect=lambda name: {
-            "vllm": "0.23.0+empty", "vllm-ascend": "0.23.0.post1",
+            "vllm": "0.30.0+empty", "vllm-ascend": "0.30.0",
         }[name]))
         self.device = Mock()
         contexts.enter_context(patch.object(vllm_worker.torch, "npu", self.device, create=True))
@@ -97,7 +97,7 @@ class TestDecodeGraphs(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "every original capture descriptor"):
             vllm_worker._refresh_ascend_decode_graphs(self.worker)  # pylint: disable=protected-access
         self.assertTrue(self.worker._rl_graph_refresh_pending)  # pylint: disable=protected-access
-        with patch.object(vllm_worker, "package_version", return_value="0.22.1"):
+        with patch.object(vllm_worker, "package_version", return_value="0.31.0"):
             with self.assertRaisesRegex(RuntimeError, "pinned"):
                 vllm_worker._refresh_ascend_decode_graphs(self.worker)  # pylint: disable=protected-access
 

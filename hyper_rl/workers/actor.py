@@ -29,7 +29,9 @@ from hyper_rl.distillation.config import DistillationConfig
 from hyper_rl.data.contracts import ExperienceBatch
 from hyper_rl.workers.input.dp_balance import balance_experience
 from hyper_rl.workers.input.batching import equalize_batch_count, plan_token_batches, select_experience_rows
-from hyper_rl.workers.adapters.context_parallel import compute_cp_token_log_probs, slice_cp_targets, gather_cp_log_probs
+from hyper_rl.workers.adapters.context_parallel import (
+    compute_cp_token_log_probs, gather_cp_log_probs, padded_sequence_length, slice_cp_targets,
+)
 from hyper_rl.workers.adapters.router_replay import RouterReplay
 from hyper_rl.weight_sync.sync import synchronized_call
 from hyper_rl.utils.monitoring.metrics import (
@@ -149,13 +151,15 @@ class Actor(torch.nn.Module):  # pylint: disable=abstract-method
             raise ValueError("attention_mask must align with sequences")
         length = sequences.shape[1]
         multiple = getattr(self.actor_model, "unified_sequence_multiple", 1)
-        padding = (-length) % multiple
+        cp_mesh = getattr(self.actor_model, "unified_cp_mesh", None)
+        # CP splits the global input. The dense adapter enforces its minimum after compaction.
+        minimum = getattr(self.actor_model, "unified_min_sequence_length", 1) if cp_mesh is not None else 1
+        padding = padded_sequence_length(length, multiple, minimum) - length
         if padding:
             sequences = functional.pad(sequences, (0, padding))
             attention_mask = functional.pad(attention_mask, (0, padding))
             if action_mask is not None:
                 action_mask = functional.pad(action_mask, (0, padding))
-        cp_mesh = getattr(self.actor_model, "unified_cp_mesh", None)
         if cp_mesh is not None:
             result = compute_cp_token_log_probs(self.actor_model, sequences, attention_mask, cp_mesh)
             if cp_local:
@@ -335,7 +339,8 @@ class Actor(torch.nn.Module):  # pylint: disable=abstract-method
         cp_mesh = getattr(self.actor_model, "unified_cp_mesh", None)
         if cp_mesh is None:
             return value
-        return slice_cp_targets(value, cp_mesh, self.actor_model.unified_sequence_multiple)
+        return slice_cp_targets(value, cp_mesh, self.actor_model.unified_sequence_multiple,
+                                getattr(self.actor_model, "unified_min_sequence_length", 1))
 
     def _cp_metrics(self, metrics: ActorMicroBatchMetrics) -> ActorMicroBatchMetrics:
         """Sum local numerators once across CP before the existing logical-DP statistics."""

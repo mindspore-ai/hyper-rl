@@ -1,5 +1,7 @@
 # Qwen3 训推一致性验收
 
+[统一使用指南](../../hyper_rl/unified_execution/README.md) · [Qwen3 实现手册](../../hyper_rl/unified_execution/models/qwen3/README.md)
+
 每个用例运行两步 GRPO。在每次 Actor 更新前，独立比较 rollout 和 Actor 对有效采样 token 给出的 log-prob；要求有效 token 数大于零、统计量有限、最大和平均绝对差均为零。两步均通过后，[验收入口](scripts/run_consistency.py) 写出包含 `passed: true` 的 JSON 报告。
 
 | 模型 | 设备 | 验收配置 |
@@ -9,15 +11,40 @@
 
 用例复用 GSM8K 的数据格式、Agent 和评分。完整模型的 native/unified 50 步训练命令及 reward 对照见 [GSM8K 训练示例](../gsm8k/README.zh.md)。
 
+## 三路动作审计
+
+下面的示例配方都使用 `old_log_prob_source: actor`。在 `run_consistency.py` 命令中增加 `--audit-actions`，
+会在每次更新前额外检查采样、Actor 重算和损失入口的 FP32 位模式，逐步报告 `sampled_version`、
+`audited_actions`、`bit_mismatches`。默认的两步配方可按数据量调整 `train.max_steps`。
+三路审计需要每步记录诊断，每个采样版本对应一次 optimizer 更新。性能测试应去掉审计选项。
+
+三份共卡配方都将推理 HCCL 端口设为 `62600-62799`。训练进程使用独立端口段，避免重复监听同一张卡的默认端口。下例和四卡启动脚本使用 `62400-62550`。
+
+从已完成的同步训练检查点恢复时，设置 `train.checkpoint.load_path` 和大于已保存步数的 `train.max_steps`。
+报告用 `initial_step` 标识恢复版本，`completed_steps` 为累计完成步数，`checks` 只包含本次执行的连续更新。
+具体命令见 [DS4.1 保存和恢复示例](../../hyper_rl/unified_execution/models/deepseek_v41/README.md#保存重启与审计)。
+
+四层 MoE 默认用 `all_gather`。要在 TP2、DP2、EP4 下检查新的结果回传，可在准备好权重后执行
+
+```bash
+torchrun --standalone --nproc-per-node=4 examples/consistency/scripts/run_consistency.py \
+  examples/consistency/configs/qwen3_moe_4l_rl.yaml --audit-actions \
+  --consistency.moe_backend=all_gather_rs --report /results/rs/consistency.json
+```
+
+单独检查 HCCL 结果回传和 ACL 图回放可运行 `torchrun --standalone --nproc-per-node=4 -m tests.st._moe_slot_return`。
+该用例生成 Top-8 槽位，覆盖负零、来源为空和路由集中的情况，无需加载权重。
+
 ## Qwen3-4B
 
 [稠密 4B 配方](configs/qwen3_4b_rl.yaml) 使用完整 Qwen3-4B 权重，两张 NPU 同置运行两步 GRPO。默认训练 TP2/SP、推理 TP2，均为 BF16、Level 3 和 V4。PIK 的 `num_leaves: auto` 在此配置解析为 2，覆盖 Attention 的 `o_proj` 和 MLP 的 `down_proj`。在已安装 Hyper-RL 和 V4 的运行容器中，从仓库根目录运行：
 
 ```bash
+export HCCL_IF_BASE_PORT=62400 HCCL_NPU_SOCKET_PORT_RANGE=62400-62550
 torchrun --standalone --local-addr=127.0.0.1 --nproc-per-node=2 \
   examples/consistency/scripts/run_consistency.py \
   examples/consistency/configs/qwen3_4b_rl.yaml \
-  --report /results/qwen3_4b_consistency.json
+  --audit-actions --report /results/qwen3_4b_consistency.json
 ```
 
 权重和数据分别挂载到 `/models/Qwen3-4B` 和 `/data/gsm8k`。
@@ -31,22 +58,12 @@ torchrun --standalone --local-addr=127.0.0.1 --nproc-per-node=2 \
 
 ## 本地复现
 
-以下命令在同一个 Bash 终端中、从仓库根目录执行。实验使用本机 Docker
+以下命令在同一个 Bash 终端中、从仓库根目录执行。实验使用本机 Docker。
 
 ### 1. 准备镜像、模型和数据
 
-宿主机需要 Linux ARM64、可用的 Docker 和 Ascend 910 系列设备，`npu-smi info` 能正常显示设备。
-运行实验需要四张空闲 NPU；构建 wheel 不需要 NPU。宿主无需安装 Torch、CANN Toolkit 等 Python/编译依赖，
-工具链由镜像提供；宿主仍需安装兼容的 NPU 驱动。
-
-```bash
-image=swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/hyper-rl:consistency-v0.30.0-cann9.2.1-arm64
-docker pull "$image"
-docker image inspect --format '{{.Id}} {{.Architecture}}' "$image"
-npu-smi info
-```
-
-依赖版本见[运行环境](../../docs/unified_execution_guide.md#运行环境)。
+按 [SWR 镜像说明](../../docker/README.zh.md#从华为云拉取镜像)选择 `DEVICE=a2`，拉取并设置本地标签 `hyper-rl:0.30.0-a2`。镜像已包含固定版本的 V4、PEFT、Accelerate 和 [vLLM 停服补丁](../../hyper_rl/unified_execution/README.md#vllm-停服顺序)。
+用 `npu-smi info` 核对四张空闲 Ascend 910B 和驱动。依赖版本见[运行环境](../../hyper_rl/unified_execution/models/qwen3/README.md#运行环境)。
 
 准备以下文件；路径相对于仓库根目录：
 
@@ -60,46 +77,7 @@ YAML 从 parquet 的 `prompt` 列读取提示、`extra_info` 列读取答案信�
 无需提前裁剪模型：启动器从完整权重中提取前四层及公共参数，保存到结果目录的 `Qwen3-MoE-4L/`，
 不修改原始模型。再次运行时，校验裁剪配置与文件哈希后复用。
 
-### 2. 准备 V4 补丁 wheel
-
-训练和推理均加载 `flash_attn_npu` 的 `0.5.0+hpbi1` wheel。可使用已有 wheel，也可从源码构建。
-
-**已有原验收 wheel：** 按实际位置设置路径，使用对应的固定校验和：
-
-```bash
-export V4_WHEEL="$(realpath ../wheels/flash_attn_npu-0.5.0+hpbi1-cp312-cp312-linux_aarch64.whl)"
-export V4_WHEEL_SHA256=5ef04a872b1be2c812bb0c36c17ba4776a4b5f9b9eabb24eab0a56a139a497c9
-printf '%s  %s\n' "$V4_WHEEL_SHA256" "$V4_WHEEL" | sha256sum --check
-```
-
-**没有 wheel：** 使用仓库提供的脚本，在现有镜像中构建：
-
-```bash
-bash docker/build_v4_wheel.sh ../wheels/v4-build
-```
-
-脚本下载固定提交的 FlashAttention NPU 和 CATLASS，应用仓库中的补丁，只编译 Ascend 910 的 V4。
-它不修改基础镜像，不向宿主安装依赖，也不占用 NPU；临时源码与编译缓存随容器删除。
-输出目录必须为空；重新构建时换一个空目录，已有成功产物可直接复用，无需再次编译。
-
-构建成功后，输出目录包含 wheel、`SHA256SUMS`、`build.json`、`build.log` 和 `environment.txt`。
-执行下面的命令，校验并选用本次产物：
-
-```bash
-wheel_dir=$(realpath ../wheels/v4-build)
-(cd "$wheel_dir" && sha256sum --check SHA256SUMS)
-export V4_WHEEL="$wheel_dir/flash_attn_npu-0.5.0+hpbi1-cp312-cp312-linux_aarch64.whl"
-export V4_WHEEL_SHA256=$(cut -d ' ' -f 1 "$wheel_dir/SHA256SUMS")
-```
-
-重新编译可能改变 wheel 的文件哈希，因此要使用本次 `SHA256SUMS` 中的值，不要填入原验收 wheel 的哈希。
-请保留 `build.json`，其中记录了源码提交、补丁及产物身份。
-下载使用宿主的 HTTP/HTTPS 代理设置；已有完整 Git 源码时，也可通过 `SOURCE_DIR` 离线构建，
-详见[构建说明](../../docker/README.md#构建-v4-补丁-wheel)。
-
-### 3. 运行两步 RL 实验
-
-保留第二步导出的 `V4_WHEEL` 和 `V4_WHEEL_SHA256`，设置本地输入、设备与结果目录：
+### 2. 运行两步 RL 实验
 
 ```bash
 export MODEL_ROOT="$(realpath ../models/Qwen3-30B-A3B)"
@@ -117,10 +95,8 @@ bash examples/consistency/scripts/run_qwen3_moe_consistency_docker.sh
 `--rollout.vllm.server_hccl_if_base_port=64000 --rollout.vllm.server_hccl_npu_socket_port_range=64000-64150`。
 请按本机可用端口选择，与训练进程的 HCCL 端口段错开。
 
-启动器依次检查输入、wheel 校验和、镜像身份和设备占用，创建独立容器，安装当前 checkout 与 RL 插件，
-将补丁 wheel 安装到 `/opt/hp-v4`，供训练进程和 vLLM worker 共同加载，然后裁剪权重并执行两步训练。
-源码、完整模型和数据以只读方式挂载；结果保存在宿主 `RESULT_ROOT`，容器退出后保留。
-启动器下载并安装 `peft==0.21.2` 和 `accelerate==1.12.0`，随后执行 `pip check`。
+启动器检查输入、镜像和设备占用，创建容器，注册挂载的 RL 插件，记录镜像内的 V4 wheel 哈希，裁剪权重并执行两步训练。
+源码、完整模型和数据以只读方式挂载。结果保存在宿主 `RESULT_ROOT`。
 首次启动会进行图编译与捕获，需要等待；过程日志写入 `run/train.log`。
 
 启动器在容器内、导入 Torch 和启动 torchrun 之前计算 CPU 线程预算，结果保存为
@@ -155,7 +131,7 @@ torchrun 之前调用 `python -m hyper_rl.utils.cpu_threads --config CONFIG --lo
 ## 配置与验证矩阵
 
 所有组合使用四张物理卡。训练的进程数为 `DP × TP × CP`，推理 worker 数为 `DP × TP × PCP`；
-不能只改一个并行度而忽略总 worker 数和 EP 整除约束。表中的 DP2 训练指 `dp_shard=2` 的 FSDP 数据并行。
+不能只改一个并行度而忽略总 worker 数和 EP 整除约束。表中的 DP2 由训练总进程数与 TP、CP、PP 推导，参数分片组大小独立设置。
 
 | 用例 | 配置 | 训练 | 推理 | 主要验证点 |
 | --- | --- | --- | --- | --- |
@@ -187,7 +163,7 @@ CONFIG="$base" RESULT_ROOT=/tmp/hyper-rl-consistency/A bash "$runner"
 
 # B：训练 FSDP2，推理开启 SP。
 CONFIG="$base" RESULT_ROOT=/tmp/hyper-rl-consistency/B bash "$runner" \
-  --train.accelerator.tp=2 --train.accelerator.dp_shard=2 \
+  --train.accelerator.tp_size=2 --train.fsdp_config.dp_shard_size=2 \
   --train.accelerator.sequence_parallel=false \
   --rollout.vllm.tensor_parallel_size=4 --rollout.vllm.data_parallel_size=1 \
   --rollout.vllm.sequence_parallel=true
@@ -210,7 +186,7 @@ CONFIG="$context" RESULT_ROOT=/tmp/hyper-rl-consistency/F bash "$runner" \
 
 # G：训练 CP1/FSDP2，推理仍为 PCP2。
 CONFIG="$context" RESULT_ROOT=/tmp/hyper-rl-consistency/G bash "$runner" \
-  --train.accelerator.cp=1 --train.accelerator.dp_shard=2
+  --train.accelerator.cp_size=1 --train.fsdp_config.dp_shard_size=2
 ```
 
 这些是可分别复现的验证组合，不表示一次启动会穷举全部拓扑。
@@ -218,7 +194,7 @@ F 提高调度上界，实际送入 MoE 的行数取决于 prompt、并发数和
 
 ## EP 与图模式对照
 
-两份训练配方均选择 HP 的 `GroupedExperts` 模块族。训练使用动态 AllToAll，推理使用 vLLM-Ascend 原生专家。TP、SP、PCP 与 DP 改变源行和专家的归属。对照 eager 与图模式时，可给上述命令增加 `--rollout.vllm.enforce_eager=true` 并更换结果目录。两种模式执行同一个专家入口。[MoE 实现](../../docs/unified_execution_guide.md#推理端的专家计算与图回放)
+两份训练配方均选择 HP 的 `GroupedExperts` 模块族。训练使用动态 AllToAll，推理用 vLLM-Ascend 路由打包和静态通信，两侧共用 HP 的专家计算。TP、SP、PCP 与 DP 改变源行和专家的归属。对照 eager 与图模式时，可给上述命令增加 `--rollout.vllm.enforce_eager=true` 并更换结果目录。两种模式执行同一个专家入口。[MoE 实现](../../hyper_rl/unified_execution/models/qwen3/README.md#推理端的专家计算与图回放)
 
 ## 检查结果
 
@@ -247,5 +223,14 @@ rg 'CONSISTENCY_CHECK|CONSISTENCY_PASS' "$RESULT_ROOT/run/train.log"
 | `Qwen3-MoE-4L/crop_manifest.json` | 裁剪权重的来源和校验信息 |
 
 默认短响应可能产生全零任务奖励，因此示例的成功不能单独证明非零梯度或学习效果。
-需要非零更新时使用下述测试夹具：它只提供明确的交替奖励，采样、模型计算、optimizer 和发布仍走真实路径。
+需要验证非零更新时，可给四层 MoE 的 `run_consistency.py` 示例追加以下两个覆盖项。
+[测试环境](../../tests/st/_deepseek_v41_reward_fixture.py)按组内样本编号返回固定奖励，保留原始正确性记录。
+它只适用于每题最多四个回答的单轮测试。真实采样、Actor 重算、反向和发布路径保持不变。
+
+```text
+--agentic.module_path=tests.st._deepseek_v41_reward_fixture --agentic.environment=deepseek_v41_reward_fixture
+```
+
+对两个专家后端分别检查 `train/gradient_norm`、`policy/version` 与报告中的 `audited_actions`。
+合成奖励只能证明更新链路受到测试。
 梯度正确性另由完整参数对照检查，不由两步采样概率检查代替。

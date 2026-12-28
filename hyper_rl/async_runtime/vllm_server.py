@@ -201,8 +201,8 @@ def install_async_routes() -> None:
     """Register routes only in explicitly enabled asynchronous vLLM services."""
     runtime = (package_version("vllm").split("+", maxsplit=1)[0],
                package_version("vllm-ascend").split("+", maxsplit=1)[0])
-    if runtime != ("0.23.0", "0.23.0.post1"):
-        raise ValueError(f"Partial rollout requires pinned vLLM 0.23.0 / Ascend 0.23.0.post1, got {runtime}")
+    if runtime != ("0.30.0", "0.30.0"):
+        raise ValueError(f"Partial rollout requires pinned vLLM and vLLM-Ascend 0.30.0, got {runtime}")
     # Optional vLLM/FastAPI dependencies exist only in the inference service.
     from fastapi import Request  # pylint: disable=C0415
     from vllm import SamplingParams  # pylint: disable=C0415

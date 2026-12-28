@@ -43,6 +43,7 @@ from hyper_rl.workers.engine.model import (
     UNIFIED_MODEL_ARCHITECTURES,
 )
 from hyper_rl.weight_sync.deepseek_v41_reload import verify_sink_reload
+from hyper_rl.weight_sync.hccl import close_weight_group
 from hyper_rl.weight_sync.model_adapter import rollout_tensor_descriptions
 from hyper_rl.weight_sync.packed_weight import unpack_packed_weights
 from hyper_rl.weight_sync.vllm_client import KEEP_SCHEDULER_PAUSED_TAG
@@ -249,6 +250,18 @@ def _target_tp_rank(value: int, tensor_parallel_size: int) -> int:
 
 
 
+
+
+def close_packed_weight_group(worker: Any, *, group_id: str) -> dict[str, Any]:
+    """Acknowledge this receiver only after destroying its matching native group."""
+    groups = getattr(worker, "_rl_packed_weight_groups", {})
+    group = groups.get(group_id)
+    if group is None:
+        raise RuntimeError(f"Packed HCCL group {group_id!r} is not initialized")
+    rank = group.rank
+    close_weight_group(group)
+    del groups[group_id]
+    return {"group_id": group_id, "group_rank": rank, "closed": True}
 
 
 def init_packed_weight_group(
@@ -710,15 +723,14 @@ def _retire_decode_graphs(wrappers: list[Any], params: Any) -> tuple[list, list]
 def _refresh_ascend_decode_graphs(worker: Any) -> None:
     """Recapture the pinned text decode graphs with new weights and awake KV memory.
 
-    The owned wake operation runs while admission is paused. Ascend 0.23 has no
-    public graph invalidation API, so both its capture entries and attention-task
-    metadata must be released together before using the runner's capture API.
+    While admission is paused, retire the capture entries and their attention
+    metadata together before using the runner capture API.
     """
     if not getattr(worker, "_rl_graph_refresh_pending", False):
         return
     runtime = tuple(package_version(name).split("+", maxsplit=1)[0] for name in ("vllm", "vllm-ascend"))
-    if runtime != ("0.23.0", "0.23.0.post1"):
-        raise RuntimeError("Decode graph publication requires the pinned vLLM/Ascend 0.23.0.post1 runtime")
+    if runtime != ("0.30.0", "0.30.0"):
+        raise RuntimeError("Decode graph publication requires the pinned vLLM/Ascend 0.30.0 runtime")
     from vllm.compilation.monitor import set_cudagraph_capturing_enabled  # pylint: disable=C0415
     from vllm.config import CUDAGraphMode  # pylint: disable=C0415
     from vllm_ascend.compilation import acl_graph  # pylint: disable=C0415
@@ -872,6 +884,9 @@ def _patch_dp_weight_rpc() -> None:
     weight_methods = frozenset((
         "get_policy_version",
         "get_unified_numerical_policy",
+        "init_packed_weight_group",
+        "receive_packed_weights",
+        "close_packed_weight_group",
         "receive_ipc_packed_weights",
     ))
 
@@ -900,6 +915,7 @@ def install_vllm_weight_sync_hooks(*, private_lifecycle: bool = True) -> None:
     for name, method in (
         ("get_unified_numerical_policy", get_unified_numerical_policy),
         ("init_packed_weight_group", init_packed_weight_group),
+        ("close_packed_weight_group", close_packed_weight_group),
         ("receive_ipc_packed_weights", receive_ipc_packed_weights),
         ("receive_packed_weights", receive_packed_weights),
     ):

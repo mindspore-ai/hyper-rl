@@ -19,6 +19,7 @@
 import base64
 import pickle
 import sys
+from threading import Barrier
 from types import SimpleNamespace
 from typing import Any, Mapping
 
@@ -96,6 +97,12 @@ class _Group:
 
     def __init__(self) -> None:
         self.buffers: list[torch.Tensor] = []
+        self.available = True
+
+    def close(self) -> None:
+        """Reject a second destroy of the same handle."""
+        assert self.available
+        self.available = False
 
     def broadcast(self, tensor: torch.Tensor, src: int) -> None:
         assert src == 0
@@ -115,9 +122,14 @@ class _Client:
         method: str,
         kwargs: Mapping[str, Any],
         base_url: str,
+        *,
+        timeout: float,
     ) -> list[dict[str, Any]]:
         """Emulate worker RPC acknowledgements and configured transport failures."""
         self.calls.append((method, kwargs, base_url))
+        if method == "close_packed_weight_group":
+            assert timeout == 90
+            return [{"group_id": kwargs["group_id"], "group_rank": rank, "closed": True} for rank in (2, 1)]
         if method == "init_direct_reshard_group":
             target_tp = int(kwargs["target_tp_rank"])
             return [
@@ -227,6 +239,88 @@ def test_hccl_transport_broadcasts_one_packed_bucket(
         "receive_packed_weights",
     ]
     torch.testing.assert_close(group.buffers[0], packed)
+
+
+def test_hccl_closes_concurrently_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Native teardown may block until the remote members also enter close."""
+    transport, client, group = _configure_transport(monkeypatch)
+    transport.release_before_server_stop(client)
+    assert not client.calls
+    endpoint = transport.prepare_packed(client)
+    rendezvous = Barrier(2, timeout=5)
+    close, rpc = group.close, client.collective_rpc
+
+    def sender() -> None:
+        rendezvous.wait()
+        close()
+
+    def workers(*args, **kwargs):
+        rendezvous.wait()
+        return rpc(*args, **kwargs)
+
+    monkeypatch.setattr(group, "close", sender)
+    monkeypatch.setattr(client, "collective_rpc", workers)
+    transport.release_before_server_stop(client)
+    transport.release_before_server_stop(client)
+    assert not group.available
+    assert [row[0] for row in client.calls] == ["init_packed_weight_group", "close_packed_weight_group"]
+    assert client.calls[-1][1]["group_id"] == client.calls[0][1]["group_id"]
+    with pytest.raises(RuntimeError, match="not initialized"):
+        transport.send_packed_bucket(client, endpoint, 0, [], 16, None, 1)
+    transport.close()
+
+
+@pytest.mark.parametrize("failure", ["missing", "duplicate", "wrong_group", "wrong_rank", "open", "timeout"])
+def test_hccl_release_requires_every_ack(monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    """Malformed or incomplete replies must fail cleanup without retrying a native destroy."""
+    transport, client, group = _configure_transport(monkeypatch)
+    transport.prepare_packed(client)
+    rpc = client.collective_rpc
+
+    def respond(*args, **kwargs):
+        results = rpc(*args, **kwargs)
+        if failure == "timeout":
+            raise TimeoutError("close timed out")
+        if failure == "missing":
+            return results[:1]
+        if failure == "duplicate":
+            return [results[0], results[0]]
+        if failure == "wrong_group":
+            results[0]["group_id"] = "other"
+        if failure == "wrong_rank":
+            results[1]["group_rank"] = True
+        if failure == "open":
+            results[1]["closed"] = False
+        return results
+
+    monkeypatch.setattr(client, "collective_rpc", respond)
+    with pytest.raises((RuntimeError, TimeoutError), match="close"):
+        transport.release_before_server_stop(client)
+    assert not group.available
+    transport.release_before_server_stop(client)
+    assert len(client.calls) == 2
+    transport.close()
+
+
+@pytest.mark.parametrize("stage", ["init_packed_weight_group", "receive_packed_weights"])
+def test_hccl_incomplete_publication_can_still_release(monkeypatch: pytest.MonkeyPatch, stage: str) -> None:
+    """A missing DP reply must neither authorize publication nor orphan the joined native group."""
+    transport, client, group = _configure_transport(monkeypatch)
+    rpc = client.collective_rpc
+
+    def incomplete(method, *args, **kwargs):
+        replies = rpc(method, *args, **kwargs)
+        return replies[:1] if method == stage else replies
+
+    monkeypatch.setattr(client, "collective_rpc", incomplete)
+    with pytest.raises(RuntimeError, match="invalid workers|invalid ACKs"):
+        endpoint = transport.prepare_packed(client)
+        transport.send_packed_bucket(client, endpoint, 0, [], 16, torch.arange(16, dtype=torch.uint8), 1)
+    transport.release_before_server_stop(client)
+    assert not group.available
+    assert len(transport._failed_buffers) == int(stage == "receive_packed_weights")
+    transport.close()
+    assert not transport._failed_buffers
 
 
 class _IPCClient:

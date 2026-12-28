@@ -27,7 +27,7 @@ from unittest.mock import Mock, patch
 import torch
 
 import hyper_rl
-from hyper_rl.unified_execution.modules import flash_attention_v4 as shared_attention
+from hyper_rl.unified_execution.ops.attention import flash_attention_v4 as shared_attention
 from hyper_rl.unified_execution.vllm.pcp_log_probs import compute_pcp_token_log_probs
 
 
@@ -87,7 +87,7 @@ def _load_backend() -> ModuleType:
     config.CUDAGraphMode = SimpleNamespace(FULL_DECODE_ONLY="decode_graph", FULL_AND_PIECEWISE="mixed_piecewise")
     fence = ModuleType("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence")
     fence.attention_transfer_window = nullcontext
-    path = Path(hyper_rl.__file__).parent / "unified_execution/vllm/attention/backend_v4.py"
+    path = Path(hyper_rl.__file__).parent / "unified_execution/vllm/backend_v4.py"
     spec = importlib.util.spec_from_file_location("_rl_v4_backend_ut", path)
     module = importlib.util.module_from_spec(spec)
     modules = {entry.__name__: entry for entry in (ascend, base, config, fence, module)}

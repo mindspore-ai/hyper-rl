@@ -29,6 +29,7 @@ from hyper_parallel.core.dtensor.tensor_redistribution import _tensor_redistribu
 from hyper_parallel.core.fully_shard import hsdp_param
 from hyper_parallel.core.pipeline_parallel._p2p import _P2P_MULTI_STREAM_GROUPS
 from hyper_parallel.distributed.context_parallel.collectives import _HYBRID_MESH_CACHE
+from hyper_rl.weight_sync.sync import WeightGroupReleaseError
 
 
 if TYPE_CHECKING:
@@ -84,17 +85,20 @@ def cleanup_processes(
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             logger.warning("Rollout manager cleanup failed: %s", exc)
     close_rollout = getattr(rollout_engine, "close", None)
-    if callable(close_rollout):
-        try:
-            close_rollout()
-        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-            logger.warning("Rollout cleanup failed: %s", exc)
-    if not runtime_started:
-        return
     try:
-        destroy_process_group()
-    except (RuntimeError, ValueError) as exc:
-        logger.warning("Distributed cleanup failed: %s", exc)
+        if callable(close_rollout):
+            close_rollout()
+    except WeightGroupReleaseError:
+        # Do not report a clean run when a publication group failed to close.
+        raise
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        logger.warning("Rollout cleanup failed: %s", exc)
+    finally:
+        if runtime_started:
+            try:
+                destroy_process_group()
+            except (RuntimeError, ValueError) as exc:
+                logger.warning("Distributed cleanup failed: %s", exc)
 
 
 def destroy_process_group() -> None:

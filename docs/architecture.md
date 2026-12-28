@@ -25,9 +25,28 @@ with `engine/` providing shared model, optimizer, residency, and offload mechani
 | Models, optimizers, and residency | `hyper_rl/workers/engine/` |
 | Token batching, DP reordering, and model adapters | `hyper_rl/workers/input/`, `adapters/` |
 | Trajectories, prompts, episodes, and experience | `hyper_rl/data/` |
-| Native-vLLM inference | `hyper_rl/rollout/` |
+| vLLM service and unified model execution | `hyper_rl/rollout/`, [unified execution](../hyper_rl/unified_execution/README.md) |
 | Weight publication and IPC/HCCL transport | `hyper_rl/weight_sync/` |
 | CPU producer, versioned samples, and partial service | `hyper_rl/async_runtime/` |
+
+## Compute and storage meshes
+
+[Preflight](../hyper_rl/config/parallel.py) uses the same layout resolver as HyperParallel.
+Set `train.world_size` for offline validation or omit it to read the global torchrun `WORLD_SIZE` (one by default).
+The configured count must match the launched training processes. Configure rollout separately under `rollout.vllm`.
+
+- `train.accelerator` defines `tp_size`, `cp_size`, `pp_size`, `ep_size` and `vp_size`.
+  Logical DP is `world_size / (tp_size × cp_size × pp_size)`. EP and VP reuse the stage ranks.
+  The global prompt count is `DP × train.prompt_batch_size`.
+- `train.fsdp_config` controls dense, expert and vocabulary storage through `dp_shard_size`,
+  `edp_shard_size` and `vdp_shard_size`. On eight ranks with TP1, PP1 and CP4, changing
+  `dp_shard_size` from 2 to 8 changes dense replicas from four to one. Logical DP stays at two.
+- When migrating, compute `world_size` from the old `dp_replicate × dp_shard × tp × cp × pp`.
+  Move the original shard sizes into `fsdp_config` and remove the old keys. Put dtypes under
+  `train.fsdp_config.mix_precision` and keep the `train.mixed_precision.enabled` switch.
+  Use `train.fsdp_config.enable_offload`, `train.activation_checkpoint`, `train.reference_cpu_offload`
+  and `train.offload_during_rollout` for residency and recomputation.
+  Rank-local optimizer checkpoints require matching compute and storage layouts.
 
 ## Control Plane
 
@@ -42,7 +61,7 @@ Configuration validates algorithms, models, device topology, and paths before st
 `train.plan_overrides` must be declared explicitly in this run's RL YAML; an empty list means no component replacements.
 Examples directly list shared HP replacement rules for RMSNorm, Attention, or MoE, without reading another training recipe at runtime or implicitly supplying family-specific rules.
 `train.reference.plan_overrides` and `train.critic.plan_overrides` can replace each role's complete rule list; each is normalized independently without modifying the Actor plan.
-The Qwen3 adapter handles only tied-parameter identity, materialization buffers, and loading provenance; it does not register a custom vLLM model.
+The training adapter handles parameter identity and loading. The unified plugin registers the HP model in vLLM.
 
 Actor/Critic share `workers/engine/optimizer.py` for stream synchronization, master-parameter gradient preparation, clipping, stepping, and gradient cleanup.
 Optimizer mini-batch membership, valid action-token normalization, and optimizer step counts remain unchanged; schedulers advance at each role update's established boundaries.
@@ -86,7 +105,7 @@ Synchronous CPU preparation overlap does not change policy versions or prefetch 
 3. Update Actor and optional Critic; publish Actor weights and verify every worker's version before advancing global_step, recording metrics, evaluating, and saving.
 
 `old_log_prob_source=actor` forces recomputation and freezing of pre-update probabilities; separate rollout probabilities remain available for diagnostics and distillation.
-Optional diagnostics do not themselves change the training denominator. The old consistency profile and bit-exact gate have been removed; distillation probability-validity checks remain.
+The optional `--audit-actions` check compares sampled, recomputed and differentiable FP32 logprobs before each optimizer update. It preserves the training denominator.
 
 ## State Ownership
 
@@ -97,7 +116,7 @@ Actor/Critic each own their model, optimizer, and scheduler. Progress belongs to
 ## Two Deployment Modes
 
 Colocated deployment uses NPU IPC; disjoint deployment uses HCCL. Configuration validation determines allowed model/parallelism combinations.
-Only native-vLLM and streaming full_gather are supported. `model_implementation=hyper`, `direct_reshard`, and top-level `consistency` are explicitly rejected.
+Native rollout is the default. Set `rollout.vllm.model_implementation: unified` with a top-level `consistency` section for synchronous unified execution. Both paths use streaming `full_gather`.
 
 ## Weight Publication and Failure Atomicity
 
@@ -114,6 +133,15 @@ Failure at any stage prevents committing a new version or resuming sampling; tra
 The new format uses `schema=2` and is incompatible with historical checkpoints. Missing or mismatched versions fail before model loading.
 HP DCP saves the model and rank-local optimizer, scheduler, dataloader, and RNG; the completion marker is committed last.
 Recovery preserves FP32 master-parameter precision, parallel topology, Critic ownership, and Teacher/RM identity checks; RNG is restored after other state.
+
+For synchronous colocated vLLM at `sleep_level=2`, an intermediate `train.checkpoint.save_steps` boundary
+writes model shards and rank-local state after the weight transfer, before training state leaves the device.
+The KV cache stays asleep during these writes. Training then offloads, wakes rollout and checks the published version.
+After the learning gate, scheduled evaluation and logging succeed, all training ranks confirm the staged step.
+Only then does the metadata owner commit `checkpoint_complete.json` with the updated counters.
+An unfinished directory is ineligible for recovery. The step needs one weight transfer and no additional sleep.
+Terminal saves still close the rollout service first. Level 1 and disjoint deployments retain their existing save order.
+
 Asynchronous completion markers bind sample-state checksums and configuration fingerprints. Samples use versioned fields without storing Python import paths for RL classes.
 Recovery requires a drained producer, with no in-flight or selected uncommitted groups; corrupt or incompatible snapshots must not be silently accepted.
 

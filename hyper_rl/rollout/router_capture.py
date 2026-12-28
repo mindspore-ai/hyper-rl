@@ -17,7 +17,6 @@
 import base64
 import binascii
 from dataclasses import dataclass
-from importlib.metadata import PackageNotFoundError, version
 import io
 import json
 from pathlib import Path
@@ -29,14 +28,6 @@ import torch
 from hyper_rl.data.contracts import RouterTrace
 
 _NPY_HEADER_LIMIT = 1024
-
-
-def uses_v2_router_capture() -> bool:
-    """The 0.30 Ascend runtime captures padded DP batches on model runner V2."""
-    try:
-        return version("vllm-ascend").split("+", 1)[0] == "0.30.0"
-    except PackageNotFoundError:
-        return False
 
 
 def _is_integer(value: Any) -> bool:

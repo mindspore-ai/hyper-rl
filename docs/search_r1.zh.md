@@ -8,7 +8,7 @@ See [prepare_data.py](../examples/search_r1/prepare_data.py), [training config](
 不使用 Docker-in-Docker。CLI指令文件使用候选容器内的`/codex-home`路径，不能引用训练容器的`/results`路径。
 Codex 只能读取该题候选文章，通过 shell 搜索；
 不挂载数据集标签、其他会话、NPU 或 Docker socket。每个会话在正式候选容器中、Codex启动前实际探测隔离边界。
-训练镜像保持`hyper-rl:v0.23.0.post1-code-agent-arm64`，候选默认使用本地构建的
+训练镜像使用 `hyper-rl:0.30.0-a2`，候选默认使用本地构建的
 `hyper-rl-codex:0.152.1-arm64`。`--candidate-image`可显式选择其他经过核验的CLI镜像。
 候选镜像仅包含Codex、Python和搜索工具，不包含模型推理库；
 两类容器的权限和挂载保持独立，见 [镜像说明](../docker/README.zh.md#search-r1-的独立-codex-候选容器)。

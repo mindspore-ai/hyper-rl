@@ -64,7 +64,7 @@ Optional environment:
   HYPER_CODE_OUTPUT_DIR       Default: output/code/<timestamp>-<pid> in the repository
   HYPER_CODE_DEVICES          Default: 4,5,6,7 (four ascending physical NPU IDs)
   HYPER_CODE_PRIVILEGED       Default: 0; set 1 explicitly if the driver requires it
-  HYPER_CODE_IMAGE            Default: unified v0.23.0.post1-code-agent-arm64
+  HYPER_CODE_IMAGE            Default: hyper-rl:0.30.0-a2
   HYPER_CODE_SANDBOX_IMAGE    Default: SWR huawei-hyper-rl/sandboxfusion-python:v2-arm64
   HYPER_CODE_SANDBOX_CONTAINER Default: hyper-rl-code-sandbox
   HYPER_CODE_ENDPOINT         Default: http://127.0.0.1:18790
@@ -89,7 +89,7 @@ repo_root=$(cd -- "${script_dir}/../../.." && pwd)
 : "${HYPER_CODE_OUTPUT_DIR:=${repo_root}/output/code/$(date +%Y%m%d-%H%M%S)-$$}"
 : "${HYPER_CODE_DEVICES:=4,5,6,7}"
 : "${HYPER_CODE_PRIVILEGED:=0}"
-: "${HYPER_CODE_IMAGE:=swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/hyper-rl:v0.23.0.post1-code-agent-arm64}"
+: "${HYPER_CODE_IMAGE:=hyper-rl:0.30.0-a2}"
 : "${HYPER_CODE_SANDBOX_IMAGE:=swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/sandboxfusion-python:v2-arm64}"
 : "${HYPER_CODE_SANDBOX_CONTAINER:=hyper-rl-code-sandbox}"
 : "${HYPER_CODE_ENDPOINT:=http://127.0.0.1:18790}"

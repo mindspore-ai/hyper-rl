@@ -25,9 +25,47 @@
 | 模型、优化器、驻留 | `hyper_rl/workers/engine/` |
 | token 分批、DP 重排、模型适配 | `hyper_rl/workers/input/`、`adapters/` |
 | 轨迹、提示、episode 和经验 | `hyper_rl/data/` |
-| native-vLLM 推理 | `hyper_rl/rollout/` |
+| vLLM 服务与统一模型执行 | `hyper_rl/rollout/`、[统一执行](../hyper_rl/unified_execution/README.md) |
 | 权重发布及 IPC/HCCL 传输 | `hyper_rl/weight_sync/` |
 | CPU producer、版本化样本、partial service | `hyper_rl/async_runtime/` |
+
+## 计算并行与参数分片
+
+Hyper-RL 在 [配置预检](../hyper_rl/config/parallel.py) 和 HP 建模时使用同一个拓扑解析器。
+`train.world_size` 表示训练进程总数，供离线预检使用。省略时读取 torchrun 的全局 `WORLD_SIZE`，单进程默认 1。
+实际启动的进程数必须与配置相符。推理仍由 `rollout.vllm` 单独配置。
+
+以下片段展示 DS4.1 八卡 Actor 的两个网格。省略模型、优化器等其他配置。
+
+```yaml
+train:
+  world_size: 8
+  accelerator:
+    tp_size: 1
+    cp_size: 4
+    pp_size: 1
+    ep_size: 8
+    vp_size: 8
+  fsdp_config:
+    dp_shard_size: 8
+    edp_shard_size: 1
+    vdp_shard_size: 1
+    enable_offload: false
+    mix_precision:
+      param_dtype: bfloat16
+      reduce_dtype: float32
+```
+
+- **数据和计算。** HP 由 `world_size / (tp_size × cp_size × pp_size)` 推导 DP。上例中两个 DP 组各处理一份数据，
+  每组四张卡共同处理同一序列。每轮提示词数为 `DP × train.prompt_batch_size`。EP 和 VP 复用已有设备。
+- **模型状态。** 稠密参数的分片组大小必须整除 `DP × CP`。上例为 1 个副本、每份分 8 片。
+  将 `dp_shard_size` 改成 2 就得到 4 个副本、每份分 2 片，逻辑 DP 和批量均不变。
+  专家与 Engram 表分别在 EP 和 VP 划分后的同一所有者之间做额外分片。
+- **迁移。** 旧配置的进程数为 `dp_replicate × dp_shard × tp × cp × pp`。把结果写入 `train.world_size`，
+  将原有分片大小写入 `train.fsdp_config`。计算轴采用 HP 的 `*_size` 名称，直接从 YAML 删除旧字段。
+  `train.mixed_precision.enabled` 保留原开关语义，计算和归约精度移入 `train.fsdp_config.mix_precision`。
+  `train.activation_checkpoint`、`train.reference_cpu_offload` 与 `train.offload_during_rollout` 独立配置。
+  恢复各卡独立保存的优化器状态需要相同的计算与存储拓扑。
 
 ## 控制面
 
@@ -39,7 +77,7 @@
 `train.plan_overrides` 必须在本次 RL YAML 中显式声明；空列表表示不替换组件。
 示例直接列出共享 HP 的 RMSNorm、Attention 或 MoE 替换规则，不在运行时读取另一份训练 recipe，也不按 family 隐式补规则。
 `train.reference.plan_overrides`、`train.critic.plan_overrides` 可替换各角色的完整规则列表，独立归一化，不修改 Actor 的计划。
-Qwen3 适配仅处理 tied 参数身份、物化缓冲与加载 provenance；不注册自定义 vLLM 模型。
+训练适配器管理参数身份和权重加载。统一执行插件负责向 vLLM 注册 HP 模型。
 
 Actor/Critic 共用 `workers/engine/optimizer.py`：同步流、准备主参数梯度、裁剪、执行 step、清理梯度。
 每个 optimizer mini-batch 的成员、有效 action-token 归一化和 optimizer 次数不变；scheduler 仍由各角色 update 的既定边界推进。
@@ -77,7 +115,7 @@ internal runner 驱动环境与工具，Codex/DeepSeek harness 保留多轮程�
 3. 更新 Actor 与可选 Critic；发布 Actor 权重并确认所有 worker 的版本，然后推进 global_step、记录指标、评估和保存。
 
 `old_log_prob_source=actor` 强制重算并冻结更新前概率；独立 rollout 概率仍保留用于诊断和蒸馏。
-可选诊断本身不改变训练分母。旧 consistency profile 和 bit-exact 门禁已经删除；蒸馏的概率有效性门禁继续保留。
+验收入口可通过 `--audit-actions` 在优化前逐位核对采样、Actor 重算和可微前向的 FP32 分数，保持训练分母不变。
 
 ## 状态所有权
 
@@ -88,7 +126,7 @@ Actor/Critic 各自拥有模型、optimizer 和 scheduler。进度属于训练�
 ## 两种 Deployment
 
 colocated 使用 NPU IPC，disjoint 使用 HCCL；具体模型和并行组合以配置校验为准。
-仅支持 native-vLLM 和流式 full_gather。`model_implementation=hyper`、`direct_reshard`、顶层 `consistency` 都会明确报错。
+默认使用原生 vLLM。同步统一执行需同时设置 `rollout.vllm.model_implementation: unified` 和顶层 `consistency`。两条路径都使用流式 `full_gather`。
 
 ## 权重发布与失败原子性
 
@@ -102,7 +140,8 @@ colocated 使用 NPU IPC，disjoint 使用 HCCL；具体模型和并行组合以
 新格式 `schema=2`。不兼容历史 checkpoint；缺失或不匹配的版本在加载模型前报错。
 HP DCP 保存模型及 rank-local optimizer、scheduler、dataloader 和 RNG；完成标记最后提交。
 恢复保持 FP32 主参数精度、并行拓扑、Critic 所有权及 Teacher/RM 身份校验；恢复 RNG 放在其他状态加载之后。
-异步完成标记链接样本状态校验和和配置指纹，样本使用版本化字段表示，不保存 RL 类的 Python 导入路径。
+同步共卡 Level 2 周期存档在权重传输后、训练卸载前暂存分片。待发布、评估与日志成功后，所有训练 rank 确认该步，再写入完成标记。恢复时跳过未完成目录。
+异步完成标记链接样本状态校验和与配置指纹，样本使用版本化字段表示，不保存 RL 类的 Python 导入路径。
 恢复要求 producer 已 drain、没有在途或 selected 未提交组；损坏和不兼容快照不能被悄悄接受。
 
 ## 扩展点

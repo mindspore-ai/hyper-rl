@@ -13,7 +13,7 @@
 # limitations under the License.
 # ============================================================================
 
-ARG AGENT_IMAGE=swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/hyper-rl@sha256:0d1e8af0cbc8eb558497958b827260fa6d9a635fc20e4ec74916587b0348731d
+ARG AGENT_IMAGE=swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/hyper-rl@sha256:ee0e756bd5905e762039b0bac5339e28756d350da356251ff9f1c71b634c8f7d
 ARG BASE_IMAGE=python:3.12.13-slim-bookworm@sha256:3f9c7f75b916e8279e24136d7a57769aba9e193715be52570417698c52d6eed0
 FROM ${AGENT_IMAGE} AS agent
 FROM ${BASE_IMAGE}

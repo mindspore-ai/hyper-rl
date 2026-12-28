@@ -50,7 +50,7 @@ Hyper-RL 是面向大语言模型与工具调用 Agent 的强化学习框架。H
 结合昇腾的计算、内存与通信能力组织训练和采样。
 
 - **FSDP 并行训练**：复用 HyperParallel 的状态分片能力及预取、通算重叠等优化机制，以已验证的 FSDP、TP、EP 组合支持 dense 与 Qwen3-30B-A3B 已验证配方。见 [FSDP 优化](https://github.com/mindspore-ai/hyper-parallel/blob/cb2dabb516bcbbb8a46a6abf62f29cd1f0b3f08d/docs/guide/fsdp.zh.md#fsdp-性能优化)。
-- **共卡与分离部署**：Qwen3 dense 支持训推共卡或独立设备部署，分别通过 NPU IPC、HCCL 发布权重；共卡按阶段释放与恢复采样侧资源。MoE 当前限于共卡，见[支持范围](#支持范围)。
+- **共卡与分离部署**：Qwen3 dense 支持训推共卡或独立设备部署，分别通过 NPU IPC、HCCL 发布权重；共卡按阶段释放与恢复采样侧资源。Qwen3-MoE 当前限于共卡，见[支持范围](#支持范围)。
 - **流式权重同步**：native-vLLM 使用 full_gather，经 IPC/HCCL 逐桶发送并在确认后释放缓冲。
 
 独立的 [HyperMulticore](https://github.com/mindspore-ai/hyper-multicore) 提供单边通信与多核 MoE 通算重叠能力，可作为底层优化基础；其 Hyper-RL 接入与端到端收益待验证。
@@ -80,14 +80,19 @@ Hyper-RL 是面向大语言模型与工具调用 Agent 的强化学习框架。H
 
 ## 📦 安装
 
-克隆独立仓库，并准备兼容的 Linux ARM64 / Ascend 运行环境。固定版本的 HyperParallel wheel 已包含在 `.artifacts/`，适用于 CPython 3.12，无需自行构建 HyperParallel。
+在 Linux ARM64 主机安装 Docker 和匹配的 Ascend 驱动。华为云 SWR 的运行镜像已包含 CANN、HyperParallel、vLLM 和设备算子。
 
 ```bash
 git clone --branch master https://github.com/mindspore-ai/hyper-rl.git
 cd hyper-rl
 ```
 
-依赖、模型/数据挂载和驱动要求见[安装说明](docs/installation.md)与[运行镜像指南](docker/README.zh.md)。
+在[华为云镜像指南](docker/README.zh.md#从华为云拉取镜像)中选择设备，拉取镜像并校验摘要。
+
+| 模型 | 镜像 |
+| --- | --- |
+| DeepSeek-V4.1 BF16 · Ascend 950 | `swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/hyper-rl:0.30.0-a5-hp55584f6d` |
+| Qwen3 · Ascend 910B | `swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/hyper-rl:0.30.0-a2-hp55584f6d` |
 
 ---
 
@@ -96,7 +101,9 @@ cd hyper-rl
 
 ## 🚀 快速开始
 
-在准备好的运行容器内，从仓库根目录启动八卡 Qwen3-4B 配方。请将模型和数据集路径替换为实际挂载位置。
+首次运行建议使用[双卡两步示例](docker/README.zh.md#双卡运行与验收)，按说明挂载源码、权重和 GSM8K 数据，再查看逐动作一致性报告。
+
+以下是 A2 容器内的八卡 Qwen3-4B 训练示例。从仓库根目录执行，替换模型和数据路径。
 
 ```bash
 bash docker/install_runtime.sh
@@ -121,12 +128,12 @@ torchrun --standalone --nproc_per_node=8 \
 
 | 示例 | 入口 |
 | :--- | :--- |
-| GSM8K | [数学训练](examples/gsm8k/README.zh.md) · [DeepSeek V4.1 单测与 8/16 设备训推验证](examples/gsm8k/README.zh.md#deepseek-v4-1-parallel) |
+| GSM8K | [数学训练](examples/gsm8k/README.zh.md) · [DeepSeek V4.1 单测与 8/16 设备训推验证](examples/gsm8k/README.zh.md#deepseek-v41-单机同步训推测试) |
 | Search-R1 | [工具调用 Agent](docs/search_r1.zh.md) |
 | Python 代码 | [代码生成与评分](examples/code/README.zh.md) |
 | SWE-Smith | [仓库型 Agent](examples/swe_smith/README.zh.md) |
 | OPD/MOPD | [教师指导训练](examples/distillation/README.zh.md) |
-| 训推一致性 | [采样概率检查](examples/consistency/README.md) |
+| 训推一致性 | [三类模型使用指南](hyper_rl/unified_execution/README.md) · [技术实现](hyper_rl/unified_execution/README.md#执行流程与代码入口) · [Qwen3 示例](examples/consistency/README.md) |
 
 ---
 
@@ -141,11 +148,11 @@ torchrun --standalone --nproc_per_node=8 \
 | :--- | :--- |
 | 训练 | GRPO、GSPO、PPO，以及单机异步 GRPO |
 | 任务 | 数学、工具调用 Agent、Python 代码和 SWE-Smith |
-| 模型 | Qwen3 Dense/MoE，以及 Qwen3.5 系列文本配方 |
+| 模型 | Qwen3 Dense/MoE、Qwen3.5 系列文本配方和 Ascend 950 上的 DeepSeek-V4.1 BF16 |
 | 运行时 | vLLM 采样、流式权重同步和 checkpoint 恢复 |
 | 可选功能 | Reward Model 评分及 OPD/MOPD |
 
-MoE 当前仅支持共卡 GRPO；多模态和多机训练仍属于规划方向。
+Qwen3-MoE 支持共卡 GRPO。[DeepSeek-V4.1 BF16](hyper_rl/unified_execution/models/deepseek_v41/README.md) 在 Ascend 950 上支持单机共卡和分卡同步 GRPO。多模态和多机训练仍属于规划方向。
 具体配置及验证边界见[示例](examples/)和[部署指南](docs/vllm_rollout.md)。
 
 ---

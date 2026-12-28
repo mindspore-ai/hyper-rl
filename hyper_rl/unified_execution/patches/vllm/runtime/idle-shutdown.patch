@@ -1,0 +1,48 @@
+--- a/vllm/v1/engine/async_llm.py
++++ b/vllm/v1/engine/async_llm.py
+@@ -281,11 +281,22 @@
+         if renderer := getattr(self, "renderer", None):
+             renderer.shutdown()
+
++        handler = getattr(self, "output_handler", None)
+         if engine_core := getattr(self, "engine_core", None):
++            # Both API owners and children receive a dead-engine sentinel on
++            # queue teardown. Keep the consumer alive for draining or failure.
++            resources = getattr(engine_core, "resources", None)
++            if (
++                handler is not None
++                and resources is not None
++                and not resources.engine_dead
++                and self.get_num_unfinished_requests() == 0
++            ):
++                cancel_task_threadsafe(handler)
++                handler = None
+             engine_core.shutdown(timeout=timeout)
+
+-        handler = getattr(self, "output_handler", None)
+         if handler is not None:
+             cancel_task_threadsafe(handler)
+
+     def get_num_unfinished_requests(self) -> int:
+--- a/vllm/entrypoints/launchers/launcher.py
++++ b/vllm/entrypoints/launchers/launcher.py
+@@ -138,6 +138,11 @@
+     async def handle_shutdown() -> None:
+         await shutdown_event.wait()
+
++        # A requested shutdown owns the drain. The watchdog would interpret
++        # intentional consumer cancellation as a crash and cut the drain short.
++        if watchdog_task is not None:
++            watchdog_task.cancel()
++
+         if engine_client is not None:
+             timeout = engine_client.vllm_config.shutdown_timeout
+             mode = "abort" if timeout == 0 else "drain"
+@@ -156,7 +161,5 @@
+         server.should_exit = True
+         logger.info_once("[shutdown] API server: signalling HTTP server shutdown")
+         server_task.cancel()
+-        if watchdog_task is not None:
+-            watchdog_task.cancel()
+         if ssl_cert_refresher:
+             ssl_cert_refresher.stop()

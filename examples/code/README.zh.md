@@ -66,7 +66,7 @@ python -m examples.code.prepare_data \
 使用 `swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/sandboxfusion-python:v2-arm64`。
 先按[镜像获取与校验](../../docker/README.zh.md#单轮-code-的-sandboxfusion-镜像)拉取并核对镜像身份；
 镜像基于独立 Python slim 环境，不继承训练基础层。
-训练镜像是 `swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/hyper-rl:v0.23.0.post1-code-agent-arm64`，两者分开运行。
+训练镜像是 `hyper-rl:0.30.0-a2`，两者分开运行。
 沙箱不挂载训练源码、权重、数据或 Docker socket。
 
 以下启动方式适用于 Docker 18 / cgroup v1。Docker 18 没有 `--cgroupns`，
@@ -160,5 +160,5 @@ python -m torch.distributed.run --standalone --nproc_per_node=4 \
 因此同时启用 `evaluation.enabled` 和 `train.checkpoint.save_final`；最终写入模型与优化器状态。
 启动前核对训练和 rollout 的总设备占用，`runtime_version` 须与实际沙箱镜像身份一致。
 验收检查有限 loss/梯度、真实参数更新、策略版本递增及更新后的再次采样。
-系统测试入口及边界见[功能与验证说明](../../docs/moe_code_agent.zh.md#系统测试)。
+系统测试入口及边界见[功能与验证说明](../../.jenkins/README.md#3-门禁触发与测试命令)。
 为快速检查链路而复用同一批题作为 train/validation 时，必须明确记录重叠，不报告为独立泛化评估。

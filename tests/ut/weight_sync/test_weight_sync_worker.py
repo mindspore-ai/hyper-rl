@@ -27,6 +27,7 @@ import hyper_rl.weight_sync.vllm_worker as worker_module
 import torch
 from hyper_rl.weight_sync.vllm_worker import (
     _native_weight_layout,
+    close_packed_weight_group,
     get_policy_version,
     init_packed_weight_group,
     install_vllm_weight_sync_hooks,
@@ -344,6 +345,21 @@ def test_worker_initializes_one_packed_group_for_all_rollout_workers(
     assert calls[0][0][2:4] == (4, 5)
 
 
+def test_worker_close_rejects_unknown_or_live_groups() -> None:
+    """Do not acknowledge the wrong group or discard a still-live communicator."""
+    group = SimpleNamespace(rank=2, available=True, close=lambda: None)
+    worker = SimpleNamespace(_rl_packed_weight_groups={"target": group, "other": object()})
+    with pytest.raises(RuntimeError, match="not initialized"):
+        close_packed_weight_group(worker, group_id="unknown")
+    with pytest.raises(RuntimeError, match="still available"):
+        close_packed_weight_group(worker, group_id="target")
+    group.close = lambda: setattr(group, "available", False)
+    assert close_packed_weight_group(worker, group_id="target") == {
+        "group_id": "target", "group_rank": 2, "closed": True,
+    }
+    assert list(worker._rl_packed_weight_groups) == ["other"]
+
+
 @pytest.mark.parametrize("engine_owned_reload", [False, True])
 def test_worker_hook_installation_runs_custom_update_and_wake_lifecycles(
     monkeypatch: pytest.MonkeyPatch,
@@ -422,6 +438,7 @@ def test_worker_hook_installation_runs_custom_update_and_wake_lifecycles(
 
     assert not hasattr(WorkerBase, "receive_direct_reshard")
     assert getattr(WorkerBase, "receive_packed_weights") is receive_packed_weights
+    assert getattr(WorkerBase, "close_packed_weight_group") is close_packed_weight_group
     assert (
         getattr(WorkerBase, "receive_ipc_packed_weights")
         is receive_ipc_packed_weights

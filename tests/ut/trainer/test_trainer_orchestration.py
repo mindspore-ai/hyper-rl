@@ -49,6 +49,7 @@ from hyper_rl.data.contracts import ExperienceBatch
 from hyper_rl.data.prompts import PromptDataset
 from hyper_rl.distillation.config import DistillationConfig
 from hyper_rl.workers.actor import Actor
+from hyper_rl.trainer.state import RLTrainerState
 from hyper_rl.trainer.sync import SyncTrainer
 from hyper_rl.utils.monitoring.metrics import ActorUpdateMetrics
 
@@ -396,6 +397,80 @@ def test_trainer_publication_releases_training_state_before_rollout_wake(
     assert calls == ["stream", "reshard", "release", "update", "release", "offload", "wake"]
 
 
+@pytest.mark.parametrize("failure", [None, "transfer", "stage", "offload", "wake", "gate", "eval", "log"])
+def test_level_two_periodic_checkpoint_order(monkeypatch: pytest.MonkeyPatch, failure: str | None) -> None:
+    """One transfer and wake per step, with the marker gated on all later checks."""
+    calls = []
+
+    def record(event: str) -> None:
+        calls.append(event)
+        if event == failure:
+            raise RuntimeError(event)
+
+    trainer = object.__new__(SyncTrainer)
+    trainer.state = RLTrainerState(max_steps=3, global_step=1)
+    trainer.parallel_dims = SimpleNamespace(dp_size=2)
+    trainer.resolved_config = {
+        "train": {"learning_gate": {}},
+        "rollout": {"engine": "vllm", "num_return_sequences": 4,
+                    "vllm": {"deployment": "colocated", "sleep_level": 2}},
+    }
+    trainer.rollout_engine = SimpleNamespace(
+        update_weights=lambda _snapshot: record("transfer"),
+        prepare_for_rollout=lambda: record("wake"),
+    )
+    trainer.residency = SimpleNamespace(
+        reshard_model=Mock(), release=Mock(), move=lambda *, offload: record("offload" if offload else "restore"),
+    )
+    trainer.publication = PolicyPublication(
+        actor=SimpleNamespace(actor_model=object()), model_registration=SimpleNamespace(name="qwen"),
+        rollout_engine=trainer.rollout_engine, residency=trainer.residency,
+    )
+    trainer.checkpoints = SimpleNamespace(
+        will_save=lambda step: step == 2,
+        stage_periodic=lambda step: record("stage"),
+        commit_staged=lambda state: record(f"commit-{state.global_step}-{state.consumed_samples}"),
+    )
+    trainer._log_steps, trainer._log_samples = 1, 0
+    trainer._tracker = SimpleNamespace(log=lambda *args, **kwargs: record("log"))
+    trainer.evaluator = SimpleNamespace(run=lambda _step: record("eval") or ({}, []))
+    monkeypatch.setattr(publication_module, "hsdp_sync_stream", lambda: None)
+    monkeypatch.setattr(trainer_module, "summarize_rollout", lambda *args, **kwargs: ({}, []))
+    monkeypatch.setattr(trainer_module, "build_training_metrics", lambda **kwargs: {})
+    monkeypatch.setattr(trainer_module, "enforce_learning_gate", lambda *args, **kwargs: record("gate"))
+    timings = {}
+
+    def publish_and_complete() -> None:
+        staged = trainer._publish_step(2, timings)
+        trainer._complete_step(step=2, batch={"sample_indices": [1]}, rollout=_rollout(),
+                               actor_update=SimpleNamespace(valid_tokens=32), critic_update=None,
+                               diagnostic_metrics={}, staged_checkpoint=staged)
+
+    expected = ["transfer", "stage", "offload", "wake", "gate", "eval", "log", "commit-2-8"]
+    if failure:
+        with pytest.raises(RuntimeError, match=failure):
+            publish_and_complete()
+        assert calls == expected[:expected.index(failure) + 1]
+    else:
+        publish_and_complete()
+        assert calls == expected
+        assert timings["checkpoint_stage"] >= 0 and timings["weight_sync"] >= 0
+
+
+@pytest.mark.parametrize("level,step,due", [(1, 2, True), (2, 1, False), (2, 3, True)])
+def test_ordinary_publications_do_not_stage(level, step, due) -> None:
+    """Level 1, non-saving steps and terminal saves retain the normal publication path."""
+    trainer = object.__new__(SyncTrainer)
+    trainer.state = RLTrainerState(max_steps=3)
+    trainer.resolved_config = {"rollout": {"engine": "vllm", "vllm": {"deployment": "colocated", "sleep_level": level}}}
+    trainer.checkpoints = SimpleNamespace(will_save=lambda _step: due)
+    trainer.publication = Mock()
+    timings = {}
+    assert not trainer._publish_step(step, timings)
+    trainer.publication.publish.assert_called_once_with(step)
+    assert "checkpoint_stage" not in timings
+
+
 def test_post_publication_release_failure_does_not_wake_rollout(monkeypatch: pytest.MonkeyPatch) -> None:
     """A failed cache release must not expose the pending policy or allocate rollout KV memory."""
     trainer = object.__new__(SyncTrainer)
@@ -438,10 +513,11 @@ def test_trainer_completes_metrics_and_evaluation_after_published_step(
         reshard_model=TrainingResidency.reshard_model,
     )
     trainer.distillation_config = DistillationConfig()
-    trainer.state = SimpleNamespace(global_step=0, max_steps=2)
+    trainer.state = RLTrainerState(max_steps=2, consumed_samples=6, consumed_tokens=14)
+    trainer.parallel_dims = SimpleNamespace(dp_size=2)
     trainer._log_samples = 1
     trainer._log_steps = 1
-    trainer.resolved_config = {"train": {"learning_gate": {"enabled": False}}}
+    trainer.resolved_config = {"train": {"learning_gate": {"enabled": False}}, "rollout": {"num_return_sequences": 3}}
     trainer.rollout_engine = SimpleNamespace()
     trainer._run_rank_synchronized = lambda _name, callback: callback()
     trainer.checkpoints = SimpleNamespace(
@@ -478,7 +554,7 @@ def test_trainer_completes_metrics_and_evaluation_after_published_step(
     SyncTrainer._complete_step(
         trainer,
         step=1,
-        batch={},
+        batch={"sample_indices": [5, 6]},
         rollout=_rollout(),
         actor_update=actor_update,
         critic_update=None,
@@ -486,7 +562,30 @@ def test_trainer_completes_metrics_and_evaluation_after_published_step(
     )
 
     assert trainer.state.global_step == 1
+    assert (trainer.state.consumed_samples, trainer.state.consumed_tokens) == (18, 16)
     assert calls == ["summarize", "metrics", "gate", "evaluate:1", "log:1"]
+
+
+def test_resume_preserves_cpu_rng_while_rebuilding_the_iterator() -> None:
+    """Reseeding a loader on resume must not draw from the restored training stream."""
+    trainer = object.__new__(SyncTrainer)
+    trainer.state = RLTrainerState(max_steps=3, global_step=2)
+    trainer.checkpoints = Mock()
+    trainer.residency = Mock()
+    trainer.rollout_engine = SimpleNamespace(policy_version=2)
+    trainer.evaluator = None
+    trainer.resolved_config = {"train": {"checkpoint": {"save_final": False}}}
+    trainer.train_dataloader = torch.utils.data.DataLoader([5], batch_size=1)
+    trainer.rollout_manager = SimpleNamespace(preparation_enabled=False)
+    expected = torch.get_rng_state()
+
+    def finish(batch: torch.Tensor) -> None:
+        assert batch.item() == 5
+        assert torch.equal(torch.get_rng_state(), expected)
+        trainer.state.global_step += 1
+
+    trainer._train_step = finish
+    assert trainer._train_and_checkpoint()
 
 
 @pytest.mark.parametrize("omit_sampling_probabilities", [False, True])
@@ -510,8 +609,9 @@ def test_trainer_runs_one_complete_synchronous_training_step(
     trainer._consistency_profile = "off"
     trainer._old_log_prob_source = "actor" if omit_sampling_probabilities else "rollout"
     trainer.algorithm = build_algorithm({"name": "grpo", "loss_aggregation": "token-mean"})
-    trainer.state = SimpleNamespace(global_step=0, max_steps=1, epoch=0)
+    trainer.state = RLTrainerState(max_steps=1)
     trainer.resolved_config = {
+        "rollout": {"num_return_sequences": 1},
         "train": {
             "checkpoint": {"save_final": False},
             "learning_gate": {"enabled": False},
@@ -694,6 +794,8 @@ def test_trainer_sets_up_runtime_with_mocked_distributed_boundary(
         fsdp_config=SimpleNamespace(enable_offload=cpu_offload),
     )
     trainer._runtime_started = False
+    trainer.resolved_config.setdefault("train", {})["world_size"] = 2 * tp_size
+    monkeypatch.setattr(builder_module.dist, "get_world_size", lambda: 2 * tp_size)
     monkeypatch.setenv("LOCAL_RANK", "1")
     monkeypatch.setattr(
         builder_module,
@@ -1313,7 +1415,7 @@ def test_trainer_builds_required_models_optimizers_and_role_runtime(
         to_dict=lambda: {},
     )
     if reference_offload is not None:
-        trainer.resolved_config["train"]["accelerator"] = {"reference_cpu_offload": reference_offload}
+        trainer.resolved_config["train"]["reference_cpu_offload"] = reference_offload
     runtime_builder = Mock(return_value=reference_runtime)
     monkeypatch.setattr(builder_module, "build_runtime_config", runtime_builder)
     setups = []
@@ -1483,10 +1585,11 @@ def test_trainer_complete_step_coordinates_colocated_checkpoint_residency(
         reshard_model=TrainingResidency.reshard_model,
     )
     trainer.distillation_config = DistillationConfig()
-    trainer.state = SimpleNamespace(global_step=0, max_steps=2)
+    trainer.state = RLTrainerState(max_steps=2, consumed_samples=6, consumed_tokens=14)
+    trainer.parallel_dims = SimpleNamespace(dp_size=2)
     trainer._log_samples = 0
     trainer._log_steps = 10
-    trainer.resolved_config = {"train": {"learning_gate": {"enabled": False}}}
+    trainer.resolved_config = {"train": {"learning_gate": {"enabled": False}}, "rollout": {"num_return_sequences": 3}}
     trainer._run_rank_synchronized = lambda _name, callback: callback()
     trainer.checkpoints = SimpleNamespace(
         will_save=lambda unused_step: True,
@@ -1509,12 +1612,12 @@ def test_trainer_complete_step_coordinates_colocated_checkpoint_residency(
     monkeypatch.setattr(trainer_module, "summarize_rollout", lambda *_args, **_kwargs: ({}, []))
     monkeypatch.setattr(trainer_module, "build_training_metrics", lambda **_kwargs: {})
     monkeypatch.setattr(trainer_module, "enforce_learning_gate", lambda *_args, **_kwargs: None)
-    update = SimpleNamespace(total_loss=0.1, gradient_norm=1.0)
+    update = SimpleNamespace(total_loss=0.1, gradient_norm=1.0, valid_tokens=2)
 
     SyncTrainer._complete_step(
         trainer,
         step=1,
-        batch={},
+        batch={"sample_indices": [5, 6]},
         rollout=_rollout(),
         actor_update=update,
         critic_update=None,
@@ -1748,8 +1851,10 @@ class TestTrainingContracts(unittest.TestCase):
     def test_final_evaluation_precedes_rollout_shutdown(self) -> None:
         """A final save must evaluate the published policy before closing its server."""
         trainer = SyncTrainer.__new__(SyncTrainer)
-        trainer.state = SimpleNamespace(global_step=1, max_steps=2)
+        trainer.state = RLTrainerState(global_step=1, max_steps=2)
+        trainer.parallel_dims = SimpleNamespace(dp_size=1)
         trainer.resolved_config = {
+            "rollout": {"num_return_sequences": 1},
             "train": {"checkpoint": {"save_final": True}, "learning_gate": {}},
             "evaluation": {"every_n_steps": 10, "at_end": False},
         }
@@ -1771,12 +1876,13 @@ class TestTrainingContracts(unittest.TestCase):
             will_save=lambda _step: True,
             complete_step=lambda *_args, **_kwargs: events.append("save"),
         )
-        update = SimpleNamespace(total_loss=0.1, gradient_norm=1.0)
+        update = SimpleNamespace(total_loss=0.1, gradient_norm=1.0, valid_tokens=2)
         with patch.object(trainer_module, "summarize_rollout", return_value=({}, [])), patch.object(
                 trainer_module, "build_training_metrics", return_value={"train/gradient_norm": 1.0}), patch.object(
                 trainer_module, "enforce_learning_gate"), patch.object(
                 trainer_module, "uses_colocated_vllm", return_value=True):
-            SyncTrainer._complete_step(trainer, step=2, batch={}, rollout=object(), actor_update=update,
+            SyncTrainer._complete_step(trainer, step=2, batch={"sample_indices": [0]}, rollout=object(),
+                                       actor_update=update,
                                    critic_update=None, diagnostic_metrics={})
         self.assertEqual(events, ["evaluate", "close", "save"])
         self.assertEqual(trainer.evaluator.last_step, 2)

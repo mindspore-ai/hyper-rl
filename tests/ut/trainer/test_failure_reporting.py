@@ -12,33 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Training failure propagation and sampler patch regressions."""
-import hashlib
-import importlib.util
+"""Training failure propagation."""
 import json
 import os
 from pathlib import Path
 import tempfile
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from tests.support.repo_paths import repo_root
 from hyper_rl.trainer.sync import SyncTrainer
 from hyper_rl.trainer.lifecycle import RunLifecycle
 from hyper_rl.utils.failure_reporting import report_failure
 
-def load_sampler_patch() -> ModuleType:
-    """Load the sampler patch distributed with the installed RL runtime."""
-    path = repo_root(__file__) / "docker/patches/patch_sampler.py"
-    spec = importlib.util.spec_from_file_location("patch_sampler", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
 
 class TestFailureReporting(unittest.TestCase):
-    """Exercise failure reporting and the native sampler patch."""
+    """Exercise failure reporting."""
 
     def test_original_failure_is_published_before_cleanup(self) -> None:
         """Cleanup errors must neither overwrite rank evidence nor replace the original exception."""
@@ -69,22 +58,3 @@ class TestFailureReporting(unittest.TestCase):
             self.assertEqual((record["stage"], record["step"]), ("training", 0))
             self.assertIn("actor OOM", record["traceback"])
             self.assertNotIn("cleanup failed", record["traceback"])
-
-    def test_sampler_patch_is_exact_idempotent_and_rejects_unknown_sources(self) -> None:
-        """A patch never silently applies to an unverified dependency version."""
-        sampler = load_sampler_patch()
-        original = b"def sample():\n    torch.npu.current_stream().wait_stream(global_stream())\n    return q\n"
-        fixed = original.replace(b"    return q", b"    q.record_stream(torch.npu.current_stream())\n    return q")
-        with tempfile.TemporaryDirectory() as directory:
-            target = Path(directory) / "sampler.py"
-            for prefix in ("", "VERL_"):
-                target.write_bytes(original)
-                with patch.multiple(sampler, **{prefix + "ORIGINAL_SHA256": hashlib.sha256(original).hexdigest(),
-                                               prefix + "PATCHED_SHA256": hashlib.sha256(fixed).hexdigest()}):
-                    self.assertEqual(sampler.apply_patch(target)["status"], "applied")
-                    self.assertEqual(sampler.apply_patch(target)["status"], "already_applied")
-                self.assertEqual(target.read_bytes(), fixed)
-            target.write_bytes(b"unknown implementation")
-            with self.assertRaisesRegex(ValueError, "Unknown sampler"):
-                sampler.apply_patch(target)
-            self.assertEqual(target.read_bytes(), b"unknown implementation")

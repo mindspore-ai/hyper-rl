@@ -58,17 +58,15 @@ python -m torch.distributed.run --standalone --nproc_per_node=4 \
 开启 R3 不会调整候选数、工具调用次数、上下文、生成预算、评测或保存设置。
 无需单独配置 `enable_return_routed_experts`；若手动设置，必须与 R3 开关一致。
 
-R3 使用共卡 native vLLM、`raw_logprobs`、训练 CP=PP=1，EPLB 关闭。路由适配器按 Transformers 的 gate 接口区分 5.6 前的概率返回值与 5.6 起的 logits 返回值。Rollout 配置取决于镜像。
+R3 使用共卡 native vLLM、`raw_logprobs`、训练 CP=PP=1，EPLB 关闭。路由适配器按 Transformers 的 gate 接口区分 5.6 前的概率返回值与 5.6 起的 logits 返回值。
 
 - vLLM / vLLM-Ascend 0.30.0 使用 V2 model runner 采集各 DP 副本的路由。16 卡 GSM8K 的 native 配方可通过
   `--train.router_replay.mode=R3` 开启，保留 TP2、多 DP 和 `FULL_DECODE_ONLY`。设为 `disabled` 即关闭。
-- vLLM 0.23.0 / vLLM-Ascend 0.23.0.post1 的 capture 要求 rollout DP1、`enforce_eager: true`，TP 覆盖共用设备。
-  上述四卡 Codex 配方使用这条路径，历史验证使用 Transformers 5.5.4。
 
 初始化线程与睡眠级别可独立选择：`--train.model_init_cpu_threads=8` 仅临时调整模型构建的
 intra-op 线程；`--rollout.vllm.sleep_level=2` 丢弃旧推理权重以降低 CPU 内存占用，
 恢复采样前必须完整发布权重。默认仍是 `null` 和 `1`，不会因 R3 自动改变。
-完整条件见 [初始化线程](../README.zh.md#模型初始化-cpu-线程)和
+完整条件见 [初始化线程](../examples/consistency/README.md#2-运行两步-rl-实验)和
 [推理生命周期](vllm_rollout.zh.md#policy-生命周期)。`full_gather` 的设备侧聚合内置生效，没有新增开关。
 
 ### 数据与执行流程

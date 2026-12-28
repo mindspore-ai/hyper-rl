@@ -4,13 +4,13 @@
 
 ## 适用范围
 
-仅保留 native-vLLM。训练模型由 HP 构建，RL 插件不注册替代 Qwen3 模型。
-插件入口为 `hyper_rl.rollout.vllm_plugin:install_runtime_hooks`，安装权重同步、工具证据、partial service 和必要采样修复。
+默认使用原生 vLLM。[统一执行](../hyper_rl/unified_execution/README.md)通过插件注册 HP 模型，使用[对应设备的 0.30 镜像](../docker/README.zh.md)。Qwen3 使用 A2，DeepSeek-V4.1 BF16 使用 A5。
+插件入口为 `hyper_rl.rollout.vllm_plugin:install_runtime_hooks`，安装权重同步、工具证据和 partial service。
 版本敏感的私有生命周期钩子必须匹配支持的 vLLM/vLLM-Ascend 组合，未知版本明确失败。
 
 ## Qwen3-30B-A3B
 
-MoE 使用本次 YAML 声明的 HP 替换规则和 native rollout。保持 GRPO、colocated、EPLB 关闭等既有约束，不支持 MoE PPO 或 disjoint。
+原生 MoE 使用本次 YAML 声明的 HP 替换规则和 native rollout。保持 GRPO、colocated、EPLB 关闭等既有约束，不支持 MoE PPO 或 disjoint。
 full_gather 将 GroupedExperts 切片还原为逐专家 checkpoint 权重，通过 native layerwise reload 更新目标存储。
 接收方持有独立 tensor，避免后续 bucket 释放造成悬空引用；回执必须覆盖全部 DP×TP worker。
 
@@ -29,7 +29,6 @@ worker 在实际加载完成后确认版本，DP engine 返回值不能代替所
 
 请求必须携带已提交策略版本。暂停 admission 后等待活动请求结束或按 partial 协议暂停，再更新参数。
 token IDs、raw logprobs、worker version 和可选路由 trace 一起返回；工具/观察 token 不成为模型 action。
-采样器修复恢复 partial prefill 中被丢弃请求的 RNG 偏移，不重建已删除的一致性模型路径。
 
 ## Policy 生命周期
 
@@ -42,7 +41,8 @@ token IDs、raw logprobs、worker version 和可选路由 trace 一起返回；�
 `WeightPublisher` 直接实现流式 full_gather；没有单实现 strategy 选择层。
 colocated 使用 IPC，disjoint 使用 HCCL。每次一个 bucket，确认后释放；超大单参数独占 bucket。
 桶计划只缓存名称和布局，不缓存完整 gather 后参数；tied 权重和 MoE 映射保持各自的 native 加载语义。
-旧 `direct_reshard` 配置和 RPC 已删除。
+分卡停服时，训练 rank 0 与 worker 协同释放额外的 HCCL 发布组。控制端核对所有接收方的回复后关闭服务。
+同时检查启动器退出码和 worker 日志。关于正常退出与推理中途失败的区别，见 [vLLM 停服顺序](../hyper_rl/unified_execution/README.md#vllm-停服顺序)。
 
 ## 配置
 
@@ -57,7 +57,7 @@ rollout:
 ```
 
 这是字段示意；启动时使用包含模型、数据、算法和设备声明的完整 examples 配置。
-运行前安装主项目和 `.`，核对 `hyper_rl.__file__` 指向当前 checkout，并检查插件 metadata 的新入口。
+按[安装指南](installation.md)核对服务与训练加载了同一份代码和插件。
 
 ## 验证状态
 

@@ -1,6 +1,9 @@
-hyper_parallel>=1.2.0.dev0
+hyper_parallel==1.2.0+g55584f6d
+omegaconf==2.3.1
+antlr4-python3-runtime==4.9.3
 torch>=2.9
 pandas>=2
+Pillow
 pyarrow>=14
 requests>=2.31
 PyYAML>=6

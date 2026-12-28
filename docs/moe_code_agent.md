@@ -62,17 +62,15 @@ Enabling R3 does not adjust candidate counts, tool calls, context, generation bu
 Do not configure `enable_return_routed_experts` separately; if set manually, it must agree with the R3 switch.
 
 R3 uses colocated native vLLM, `raw_logprobs`, training CP=PP=1 and disabled EPLB.
-The adapter preserves the Transformers gate return contract, with probabilities before 5.6 and logits from 5.6 onward. Rollout settings depend on the image.
+The adapter preserves the Transformers gate return contract, with probabilities before 5.6 and logits from 5.6 onward.
 
 - vLLM / vLLM-Ascend 0.30.0 uses model runner V2 to capture routes per DP replica. In the 16-NPU native GSM8K recipe,
   set `--train.router_replay.mode=R3` to enable replay with TP2, multiple DP replicas and `FULL_DECODE_ONLY`. Set it to `disabled` to turn replay off.
-- With vLLM 0.23.0 / vLLM-Ascend 0.23.0.post1, capture requires rollout DP1 and `enforce_eager: true`, with TP spanning the colocated devices.
-  The four-device Codex recipe above uses this path and was validated with Transformers 5.5.4.
 
 Initialization threads and sleep level are independent: `--train.model_init_cpu_threads=8` temporarily changes only model-construction
 intra-op threads. `--rollout.vllm.sleep_level=2` discards old inference weights to reduce CPU memory,
 requiring complete weight publication before sampling resumes. Defaults remain `null` and `1`; R3 does not change them automatically.
-See [initialization threads](../README.md#cpu-threads-for-model-initialization) and
+See [initialization threads](../examples/consistency/README.md#2-运行两步-rl-实验) and
 [inference lifecycle](vllm_rollout.md#policy-lifecycle) for all conditions. Device-side gathering for `full_gather` is built in, without a new switch.
 
 ### Data and Execution Flow

@@ -1,0 +1,55 @@
+diff --git a/hyper_multicore/ops/hyper_mega_gate/op_kernel/route_pipeline.h b/hyper_multicore/ops/hyper_mega_gate/op_kernel/route_pipeline.h
+index 8bab48d..229c6f4 100644
+--- a/hyper_multicore/ops/hyper_mega_gate/op_kernel/route_pipeline.h
++++ b/hyper_multicore/ops/hyper_mega_gate/op_kernel/route_pipeline.h
+@@ -144,6 +144,10 @@ class RoutePipeline {
+     const uint32_t count = batch_rows_ * expert_align_;
+     pipe.InitBuffer(input_queue, 1, count * sizeof(float));
+     pipe.InitBuffer(output_queue, 1, count * sizeof(float));
++#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
++    TBuf<TPosition::VECCALC> mask_buffer;
++    pipe.InitBuffer(mask_buffer, ((count + 255) / 256) * 32);
++#endif
+     for (uint32_t offset = 0; offset < row_count_; offset += batch_rows_) {
+       const uint64_t row = first_row_ + offset;
+       const uint32_t rows = BatchRowCount(offset);
+@@ -153,6 +157,21 @@ class RoutePipeline {
+       input = input_queue.DeQue<float>();
+       LocalTensor<float> output = output_queue.AllocTensor<float>();
+       Sqrt(output, input, rows * expert_align_);
++#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
++      // Backward consumes the saved FP32 scores. Use precise sqrt in its valid domain,
++      // keeping the original result for non-finite and out-of-range inputs.
++      constexpr float limit = 8.507058665963222e37f;  // FLT_MAX / 4
++      const uint32_t elements = rows * expert_align_;
++      LocalTensor<uint8_t> mask = mask_buffer.Get<uint8_t>();
++      CompareScalar(mask, input, limit, CMPMODE::LE, elements);
++      PipeBarrier<PIPE_V>();
++      Mins(input, input, limit, elements);
++      PipeBarrier<PIPE_V>();
++      static constexpr SqrtConfig config = {SqrtAlgo::PRECISION_0ULP_FTZ_FALSE};
++      Sqrt<float, config>(input, input, elements);
++      PipeBarrier<PIPE_V>();
++      Select(output, mask, input, output, SELMODE::VSEL_TENSOR_TENSOR_MODE, elements);
++#endif
+       output_queue.EnQue(output);
+       output = output_queue.DeQue<float>();
+       CopyOutRows(route_scores_, row, rows, expert_count_, expert_align_, output);
+diff --git a/hyper_multicore/ops/hyper_mega_gate_grad/op_kernel/route_grad_pipeline.h b/hyper_multicore/ops/hyper_mega_gate_grad/op_kernel/route_grad_pipeline.h
+index c6be01d..88ea0ef 100644
+--- a/hyper_multicore/ops/hyper_mega_gate_grad/op_kernel/route_grad_pipeline.h
++++ b/hyper_multicore/ops/hyper_mega_gate_grad/op_kernel/route_grad_pipeline.h
+@@ -312,7 +312,13 @@ class RouteGradPipeline : private TokenRowPipeline {
+       if (multiply) {
+         Mul(destination, left_value, right_value, element_count);
+       } else {
++#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
++        // Preserve FP32 division rounding before routing gradients are accumulated.
++        static constexpr DivConfig config = {DivAlgo::PRECISION_0ULP_FTZ_FALSE};
++        Div<float, config>(destination, left_value, right_value, element_count);
++#else
+         Div(destination, left_value, right_value, element_count);
++#endif
+       }
+       output_queue.EnQue(destination);
+       destination = output_queue.DeQue<float>();

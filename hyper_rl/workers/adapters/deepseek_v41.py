@@ -23,6 +23,8 @@ from typing import Any
 
 import torch
 
+from hyper_rl.workers.adapters.context_parallel import padded_sequence_length
+
 
 def _bind_tp_indexer_selection(model: torch.nn.Module) -> None:
     """Keep CSA2's in-place mask off the TP collective's autograd leaf."""
@@ -37,7 +39,7 @@ def _bind_tp_indexer_selection(model: torch.nn.Module) -> None:
 
 def bind_context_parallel(model: torch.nn.Module, mesh: Any) -> None:
     """Use the CP mesh already bound by HyperParallel to every CSA2 layer."""
-    from hyper_parallel.models.deepseek_v41.adapter.data.runtime import DeepseekV41Runtime  # pylint: disable=C0415
+    from hyper_parallel.models.deepseek_v41.data.processor import DeepseekV41Runtime  # pylint: disable=C0415
 
     contexts = [getattr(layer.self_attn, "cp_context", None) for layer in model.model.layers]
     cp_mesh = getattr(contexts[0], "mesh", None) if contexts else None
@@ -47,7 +49,9 @@ def bind_context_parallel(model: torch.nn.Module, mesh: Any) -> None:
     if mesh.tp_size > 1:
         _bind_tp_indexer_selection(model)
     model.unified_cp_mesh = cp_mesh
-    model.unified_sequence_multiple = mesh.cp_size * (mesh.tp_size if mesh.sequence_parallel or mesh.ep_size > 1 else 1)
+    # Align the global padded length before HP partitions the document. No padding is inserted between ranks.
+    local_multiple = mesh.tp_size if mesh.sequence_parallel or mesh.ep_size > 1 else 1
+    model.unified_sequence_multiple = mesh.cp_size * local_multiple
     model.rl_prepare_cp_batch = partial(_prepare_cp_batch, DeepseekV41Runtime(include_image_sequence_start=False))
     indexers = (getattr(layer.self_attn, "indexer", None) for layer in model.model.layers)
     active = tuple(dict.fromkeys(module for module in indexers if getattr(module, "loss_coeff", 0)))
@@ -177,7 +181,8 @@ def bind_dense_batch_forward(model: torch.nn.Module, *, sequence_multiple: int =
             raise ValueError("DeepSeek packed rows must contain at least one token")
         # TP-extend-EP splits tokens even without dense sequence parallelism.
         # Align after compaction, keeping all synthetic tokens strictly causal and trailing.
-        padding = (-valid) % sequence_multiple
+        minimum = getattr(model, "unified_min_sequence_length", 1)
+        padding = padded_sequence_length(valid, sequence_multiple, minimum) - valid
         if position_ids is not None:
             position_ids = position_ids.expand_as(input_ids)[keep].unsqueeze(0)
         mask = kwargs.get("router_token_mask")

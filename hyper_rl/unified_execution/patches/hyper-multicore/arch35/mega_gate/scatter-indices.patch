@@ -1,0 +1,89 @@
+diff --git a/hyper_multicore/ops/hyper_mega_gate_grad/op_host/op_api/hyper_mega_gate_route_grad.cpp b/hyper_multicore/ops/hyper_mega_gate_grad/op_host/op_api/hyper_mega_gate_route_grad.cpp
+index 4e074fb..8f5b24b 100644
+--- a/hyper_multicore/ops/hyper_mega_gate_grad/op_host/op_api/hyper_mega_gate_route_grad.cpp
++++ b/hyper_multicore/ops/hyper_mega_gate_grad/op_host/op_api/hyper_mega_gate_route_grad.cpp
+@@ -108,9 +108,9 @@ const aclTensor *HyperMegaGateRouteGrad(const aclTensor *logits, const aclTensor
+                                                        route_scores, expert_indices, runtime_config, diagnostic_buffer,
+                                                        top_k, routed_scaling_factor, executor);
+   CHECK_RET(route_grad.selected_score_grad != nullptr && route_grad.zero_score_grad != nullptr, nullptr);
+-  const auto *linear_indices = HyperMegaGateLinearIndex(expert_indices, route_grad.zero_score_grad, executor);
+-  CHECK_RET(linear_indices != nullptr, nullptr);
+-  const auto *score_grad = HyperMegaGateScatterSelectedGrad(route_grad.zero_score_grad, linear_indices,
++  const auto *scatter_indices = HyperMegaGateScatterIndices(expert_indices, route_grad.zero_score_grad, executor);
++  CHECK_RET(scatter_indices != nullptr, nullptr);
++  const auto *score_grad = HyperMegaGateScatterSelectedGrad(route_grad.zero_score_grad, scatter_indices,
+                                                             route_grad.selected_score_grad, executor);
+   CHECK_RET(score_grad != nullptr, nullptr);
+   const auto *doubled_scores = HyperMegaGateDoubleRouteScores(route_scores, executor);
+diff --git a/hyper_multicore/ops/hyper_mega_gate_grad/op_host/op_api/hyper_mega_gate_route_grad_post.cpp b/hyper_multicore/ops/hyper_mega_gate_grad/op_host/op_api/hyper_mega_gate_route_grad_post.cpp
+index 872f016..5148ab7 100644
+--- a/hyper_multicore/ops/hyper_mega_gate_grad/op_host/op_api/hyper_mega_gate_route_grad_post.cpp
++++ b/hyper_multicore/ops/hyper_mega_gate_grad/op_host/op_api/hyper_mega_gate_route_grad_post.cpp
+@@ -12,6 +12,7 @@
+ #include "opdev/make_op_executor.h"
+ #include "opdev/op_def.h"
+ #include "opdev/op_dfx.h"
++#include "opdev/platform.h"
+
+ namespace l0op {
+
+@@ -54,26 +55,30 @@ aclTensor *ResolveOutput(const aclTensor *reference, const aclTensor *output, ac
+
+ }  // namespace
+
+-const aclTensor *HyperMegaGateLinearIndex(const aclTensor *expert_indices, const aclTensor *zero_score_grad,
+-                                          aclOpExecutor *executor) {
+-  L0_DFX(HyperMegaGateLinearIndex, expert_indices, zero_score_grad);
++const aclTensor *HyperMegaGateScatterIndices(const aclTensor *expert_indices, const aclTensor *zero_score_grad,
++                                             aclOpExecutor *executor) {
++  L0_DFX(HyperMegaGateScatterIndices, expert_indices, zero_score_grad);
+   CHECK_RET(expert_indices != nullptr && zero_score_grad != nullptr && executor != nullptr, nullptr);
+   CHECK_RET(expert_indices->GetDataType() == op::DataType::DT_INT64, nullptr);
+   const auto *indices_matrix = EnsureKernelTensorMetadata(expert_indices, executor);
+   const auto *zero_score_grad_matrix = EnsureKernelTensorMetadata(zero_score_grad, executor);
+   CHECK_RET(indices_matrix != nullptr && zero_score_grad_matrix != nullptr, nullptr);
++  // Ascend 950 scatters along axis 1 directly. 910B/910C require flattened offsets.
++  if (op::GetCurrentPlatformInfo().GetSocVersion() == op::SocVersion::ASCEND950) {
++    return indices_matrix;
++  }
+   return l0op::LinearIndex(indices_matrix, zero_score_grad_matrix, 1, false, executor);
+ }
+
+ const aclTensor *HyperMegaGateScatterSelectedGrad(const aclTensor *zero_score_grad,
+-                                                  const aclTensor *expert_indices_int32,
++                                                  const aclTensor *scatter_indices,
+                                                   const aclTensor *selected_score_grad, aclOpExecutor *executor) {
+-  L0_DFX(HyperMegaGateScatterSelectedGrad, zero_score_grad, expert_indices_int32, selected_score_grad);
+-  CHECK_RET(zero_score_grad != nullptr && expert_indices_int32 != nullptr && selected_score_grad != nullptr &&
++  L0_DFX(HyperMegaGateScatterSelectedGrad, zero_score_grad, scatter_indices, selected_score_grad);
++  CHECK_RET(zero_score_grad != nullptr && scatter_indices != nullptr && selected_score_grad != nullptr &&
+               executor != nullptr,
+             nullptr);
+   const auto *zero_score_grad_matrix = EnsureKernelTensorMetadata(zero_score_grad, executor);
+-  const auto *expert_indices_matrix = EnsureKernelTensorMetadata(expert_indices_int32, executor);
++  const auto *expert_indices_matrix = EnsureKernelTensorMetadata(scatter_indices, executor);
+   const auto *selected_score_grad_matrix = EnsureKernelTensorMetadata(selected_score_grad, executor);
+   CHECK_RET(
+     zero_score_grad_matrix != nullptr && expert_indices_matrix != nullptr && selected_score_grad_matrix != nullptr,
+diff --git a/hyper_multicore/ops/hyper_mega_gate_grad/op_host/op_api/hyper_mega_gate_route_grad_post.h b/hyper_multicore/ops/hyper_mega_gate_grad/op_host/op_api/hyper_mega_gate_route_grad_post.h
+index 0f5e948..1690e3f 100644
+--- a/hyper_multicore/ops/hyper_mega_gate_grad/op_host/op_api/hyper_mega_gate_route_grad_post.h
++++ b/hyper_multicore/ops/hyper_mega_gate_grad/op_host/op_api/hyper_mega_gate_route_grad_post.h
+@@ -12,13 +12,13 @@
+
+ namespace l0op {
+
+-/** Convert axis-local expert indices into production CANN ScatterElementsV2 indices. */
+-const aclTensor *HyperMegaGateLinearIndex(const aclTensor *expert_indices, const aclTensor *zero_score_grad,
+-                                          aclOpExecutor *executor);
++/** Prepare the indices required by the device-specific ScatterElementsV2 implementation. */
++const aclTensor *HyperMegaGateScatterIndices(const aclTensor *expert_indices, const aclTensor *zero_score_grad,
++                                             aclOpExecutor *executor);
+
+ /** Scatter selected gradients with production CANN add reduction semantics. */
+ const aclTensor *HyperMegaGateScatterSelectedGrad(const aclTensor *zero_score_grad,
+-                                                  const aclTensor *expert_indices_int32,
++                                                  const aclTensor *scatter_indices,
+                                                   const aclTensor *selected_score_grad, aclOpExecutor *executor);
+
+ /** Double route scores with the production CANN Muls kernel. */

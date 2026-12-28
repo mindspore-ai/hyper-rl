@@ -37,7 +37,7 @@ from .st_evidence import validate_phase, validate_sessions
 
 HERE = Path(__file__).resolve().parent
 ROOT = REPO_ROOT
-BASE_IMAGE = "swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/hyper-rl:v0.23.0.post1-code-agent-arm64"
+BASE_IMAGE = "hyper-rl:0.30.0-a2"
 DEFAULT_RESULT_ROOT = ROOT / "output"
 
 

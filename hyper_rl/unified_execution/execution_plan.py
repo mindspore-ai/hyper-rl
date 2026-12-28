@@ -22,7 +22,6 @@ from fnmatch import fnmatchcase
 from hyper_rl.unified_execution.models import get_model_family, model_families
 
 EXPERTS_TARGET = "hyper_parallel.components.modules.GroupedExperts"
-ROLLOUT_EXPERTS_TARGET = "hyper_rl.unified_execution.vllm.moe.grouped_experts.build_rollout_experts"
 PIK_GQA_TARGET = "hyper_rl.unified_execution.modules.grouped_query_attention.build_grouped_query_attention"
 PIK_LINEAR_TARGET = "hyper_rl.unified_execution.modules.row_parallel_linear.build_pik_linear"
 

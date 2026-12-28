@@ -13,7 +13,7 @@
 # limitations under the License.
 # ============================================================================
 """Training-to-rollout publication boundary."""
-from typing import Any
+from typing import Any, Callable
 from hyper_rl.weight_sync.sync import PolicySnapshot
 from hyper_parallel import hsdp_sync_stream
 
@@ -28,8 +28,8 @@ class PolicyPublication:
         self.residency = residency
         self.reward_model_client = reward_model_client
 
-    def publish(self, next_step: int) -> None:
-        """Transfer the updated Actor and restore rollout residency."""
+    def publish(self, next_step: int, *, before_offload: Callable[[], None] | None = None) -> None:
+        """Transfer the Actor, optionally snapshot resident shards, then wake rollout."""
         if getattr(self, "reward_model_client", None) is not None and self.reward_model_client.state != "sleeping":
             raise RuntimeError("Reward model must be sleeping before Actor publication")
         hsdp_sync_stream()
@@ -45,5 +45,8 @@ class PolicyPublication:
         # Publication can refill the allocator with gathered weights and IPC buffers.
         # Receivers acknowledge synchronized copies before we release cache and wake KV memory.
         self.residency.release()
+        if before_offload is not None:
+            before_offload()
+            self.residency.release()
         self.residency.move(offload=True)
         self.rollout_engine.prepare_for_rollout()

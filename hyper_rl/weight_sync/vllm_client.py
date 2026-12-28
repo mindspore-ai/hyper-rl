@@ -95,6 +95,8 @@ class VLLMWeightSyncClientMixin:
         method: str,
         kwargs: Optional[Mapping[str, Any]] = None,
         base_url: Optional[str] = None,
+        *,
+        timeout: Optional[float] = None,
     ) -> list[Any]:
         """Invoke one registered worker method on every inference rank."""
         response = self._request(
@@ -102,6 +104,7 @@ class VLLMWeightSyncClientMixin:
             "collective_rpc",
             {"method": method, "kwargs": dict(kwargs or {})},
             base_url=base_url,
+            timeout=timeout,
         )
         results = response.get("results")
         if not isinstance(results, list):

@@ -31,6 +31,7 @@ import hyper_rl.rollout.vllm as vllm_module
 from hyper_rl.workers.engine.model import ModelRegistration, resolve_vllm_model
 from hyper_rl.rollout.base import GenerationRequest, GenerationSettings
 from hyper_rl.rollout.vllm import VLLMGenerationEngine
+from hyper_rl.weight_sync.sync import WeightGroupReleaseError
 
 
 def _model() -> ModelRegistration:
@@ -172,6 +173,7 @@ def test_shared_vllm_endpoint_has_one_owner_and_normal_lifecycle(
         config["visible_devices"] = "2,3"
     transfer = SimpleNamespace(
         publish=lambda _client, _snapshot: None,
+        release_before_server_stop=lambda client: events.append(("release", client.base_url)),
         close=lambda: events.append("transfer-close"),
     )
     monkeypatch.setenv("LOCAL_RANK", "0")
@@ -219,6 +221,36 @@ def test_shared_vllm_endpoint_has_one_owner_and_normal_lifecycle(
     assert peer_client.base_url == owner_client.base_url
     assert len([event for event in events if isinstance(event, tuple) and event[0] == "launch"]) == 1
     assert events[-2:] == ["server-close", "transfer-close"]
+    if deployment == "disjoint":
+        assert events[-3] == ("release", owner_client.base_url)
+    else:
+        assert ("release", owner_client.base_url) not in events
+
+
+@pytest.mark.parametrize("server_failed", [False, True])
+def test_release_failure_still_attempts_server_cleanup(monkeypatch: pytest.MonkeyPatch, server_failed: bool) -> None:
+    """Propagate the failed handshake after cleanup, without reconnecting to the server."""
+    events = []
+    client = vllm_module._VLLMHTTPClient(None, "http://127.0.0.1:8100", "qwen", 1)
+    def stop():
+        events.append("server")
+        if server_failed:
+            raise RuntimeError("server did not stop")
+
+    monkeypatch.setattr(client, "close", stop)
+
+    def failed_release(connection):
+        assert connection is client
+        events.append("release")
+        raise RuntimeError("missing receiver")
+
+    publisher = SimpleNamespace(release_before_server_stop=failed_release, close=lambda: events.append("buffers"))
+    engine = VLLMGenerationEngine(_model(), {"vllm": {"deployment": "disjoint"}}, client, publisher)
+    reason = "missing receiver.*server did not stop" if server_failed else "missing receiver"
+    with pytest.raises(WeightGroupReleaseError, match=reason):
+        engine.close()
+    assert events == (["release", "server"] if server_failed else ["release", "server", "buffers"])
+    assert engine.client_initialized == server_failed
 
 
 def test_sync_generate_executes_complete_http_generation_pipeline(

@@ -88,7 +88,7 @@ policy version 和零损失 padding。
 
 ## 图执行配置
 
-固定 vLLM 0.23.0 / vLLM-Ascend 0.23.0.post1、rollout DP1 支持显式 FULL_DECODE_ONLY：
+固定 vLLM 0.30.0 / vLLM-Ascend 0.30.0、rollout DP1 支持显式 FULL_DECODE_ONLY：
 设置 `enforce_eager=false`，在 `rollout.vllm` 下加入以下配置，并保持 `max_num_seqs=4`。
 
 ```yaml

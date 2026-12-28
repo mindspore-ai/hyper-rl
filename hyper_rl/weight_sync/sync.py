@@ -17,6 +17,7 @@
 __all__ = [
     "ActorRolloutWeightSync",
     "PolicySnapshot",
+    "WeightGroupReleaseError",
     "coordinator_call",
     "synchronized_call",
     "synchronize_error",
@@ -100,6 +101,10 @@ def coordinator_call(operation: str, callback: Callable[[], Any]) -> Any:
     shared = [result]
     dist.broadcast_object_list(shared, src=0)
     return shared[0]
+
+
+class WeightGroupReleaseError(RuntimeError):
+    """The controller could not confirm closure of the complete publication group."""
 
 
 class ActorRolloutWeightSync:
@@ -309,6 +314,14 @@ class ActorRolloutWeightSync:
                 if client.is_paused() or client.is_sleeping():
                     raise RuntimeError("vLLM remained paused or sleeping after resume")
             self._control_call("rollout residency check", verify_ready)
+
+    def release_before_server_stop(self, client: VLLMWeightSyncClientMixin) -> None:
+        """Use the current server without starting one during cleanup."""
+        if self._deployment == "disjoint" and self._weight_transfer is not None:
+            try:
+                self._weight_transfer.release_before_server_stop(client)
+            except Exception as error:  # pylint: disable=broad-exception-caught
+                raise WeightGroupReleaseError(f"Weight group release failed: {error}") from error
 
     def close(self) -> None:
         """Release resources owned by the selected transfer implementation."""

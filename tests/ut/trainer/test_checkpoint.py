@@ -147,6 +147,20 @@ def _manager(tmp_path: Path) -> tuple[RLCheckpointManager, Any]:
     return manager, trainer
 
 
+@pytest.mark.parametrize(("saved", "active"), [(None, "a"), ("a", None), ("a", "b")])
+def test_resume_rejects_changed_frozen_engram(tmp_path, monkeypatch, saved, active):
+    """A resumed model must have the same storage policy, table contents and hash assets."""
+    manager, _ = _manager(tmp_path)
+    directory = tmp_path / "step_1"
+    directory.mkdir()
+    manifest = {"schema": CHECKPOINT_SCHEMA, "world_size": 1, "engram_digest": saved}
+    (directory / "checkpoint_complete.json").write_text(json.dumps(manifest), encoding="utf-8")
+    monkeypatch.setattr(checkpoint_backend.dist, "get_world_size", lambda: 1)
+    monkeypatch.setattr(manager, "_engram_digest", lambda: active)
+    with pytest.raises(RuntimeError, match="frozen Engram"):
+        manager.validate_resume()
+
+
 @pytest.mark.parametrize("checkpoint_policy", [False, None, "true"])
 def test_resume_rejects_optimizer_precision_change(tmp_path, monkeypatch, checkpoint_policy) -> None:
     """A BF16-only checkpoint cannot silently recreate lost FP32 master precision."""
@@ -168,7 +182,8 @@ def test_resume_rejects_missing_or_changed_master_partition(tmp_path, monkeypatc
     """Equal world sizes cannot make different rank-local optimizer partitions compatible."""
     manager, _ = _manager(tmp_path)
     manager.resolved_config = {"train": {"plan_overrides": [], "optimizer": {"fp32_main_params": True},
-                                         "accelerator": {"dp_shard": 2, "tp": 1}}}
+                                         "world_size": 2, "accelerator": {"tp_size": 1},
+                                         "fsdp_config": {"dp_shard_size": 2}}}
     directory = tmp_path / "step_1"
     directory.mkdir()
     manifest = {"schema": CHECKPOINT_SCHEMA, "world_size": 2, "critic": False, "distillation_fingerprint": None,
@@ -177,6 +192,20 @@ def test_resume_rejects_missing_or_changed_master_partition(tmp_path, monkeypatc
     monkeypatch.setattr(checkpoint_backend.dist, "get_world_size", lambda: 2)
     with pytest.raises(RuntimeError, match="parallel topology differs"):
         manager.validate_resume()
+
+
+@pytest.mark.parametrize("key", ["dp_shard_size", "edp_shard_size", "vdp_shard_size"])
+def test_resume_rejects_storage_change_with_same_compute_mesh(tmp_path, key):
+    """A fixed logical batch and world do not guarantee the same rank-local Adam state."""
+    manager, _ = _manager(tmp_path)
+    train = {"world_size": 16, "accelerator": {"cp_size": 4, "ep_size": 8, "vp_size": 8},
+             "fsdp_config": {"dp_shard_size": 8, "edp_shard_size": 1, "vdp_shard_size": 1}}
+    manager.resolved_config = {"train": train}
+    manifest = {"optimizer_parallel_topology": checkpoint_backend._optimizer_topology(manager.resolved_config)}
+    manager._validate_optimizer_manifest(manifest)
+    train["fsdp_config"][key] = 2
+    with pytest.raises(RuntimeError, match="parallel topology differs"):
+        manager._validate_optimizer_manifest(manifest)
 
 
 
@@ -569,8 +598,9 @@ def test_resume_preflight_rejects_incomplete_state(
         manager.validate_resume()
 
 
+@pytest.mark.parametrize("staged", [False, True])
 def test_dcp_roundtrip_restores_weights_and_adam_moments(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, staged: bool,
 ) -> None:
     """Real DCP files restore updated model tensors, Adam moments, and RL progress."""
     manager, trainer = _manager(tmp_path)
@@ -589,7 +619,14 @@ def test_dcp_roundtrip_restores_weights_and_adam_moments(
     monkeypatch.setattr(checkpoint_backend.torch, "set_rng_state", restored_rng.append)
     monkeypatch.setattr(trainer.device_handle, "set_rng_state", lambda rng, _device: restored_rng.append(rng))
 
-    manager.complete_step(state, loss=0.5, grad_norm=1.0)
+    if staged:
+        manager.stage_periodic(1)
+        assert not (manager.directory(1) / "checkpoint_complete.json").exists()
+        with pytest.raises(RuntimeError):
+            manager.validate_resume()
+        manager.commit_staged(state)
+    else:
+        manager.complete_step(state, loss=0.5, grad_norm=1.0)
     trainer.actor.actor_model = torch.nn.Linear(3, 2)
     trainer.actor.optimizer = torch.optim.Adam(trainer.actor.actor_model.parameters(), lr=0.1, foreach=False)
     trainer.train_dataloader.value = "changed"
@@ -607,6 +644,45 @@ def test_dcp_roundtrip_restores_weights_and_adam_moments(
     assert trainer.train_dataloader.value == "dataloader-live"
     assert vars(restored_state) == vars(state)
     assert len(restored_rng) == 2
+
+
+def test_staged_checkpoint_requires_all_ranks_to_finish_publication(tmp_path, monkeypatch) -> None:
+    """Failed or mismatched policies cannot advertise a staged directory as recoverable."""
+    manager, _ = _manager(tmp_path)
+    marker = manager.directory(1) / "checkpoint_complete.json"
+    marker.parent.mkdir()
+    marker.touch()
+    monkeypatch.setattr(checkpoint_backend.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(checkpoint_backend.dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(checkpoint_backend, "SkipDTensorDispatch", MagicMock)
+    save = MagicMock()
+    monkeypatch.setattr(checkpoint_backend, "dcp_save", save)
+    with pytest.raises(ValueError, match="intermediate"):
+        manager.stage_periodic(2)
+    manager.stage_periodic(1)
+    assert not marker.exists()
+    with pytest.raises(RuntimeError, match="awaits publication"):
+        manager.stage_periodic(1)
+    with pytest.raises(RuntimeError, match="does not match"):
+        manager.commit_staged(SimpleNamespace(global_step=2))
+    state = SimpleNamespace(global_step=1, epoch=1, consumed_samples=2, consumed_tokens=3)
+
+    def reject_peer(operation, callback):
+        callback()
+        if operation == "checkpoint publication check":
+            raise RuntimeError("publication rejected on peer")
+
+    manager.run_synchronized = reject_peer
+    with pytest.raises(RuntimeError, match="rejected on peer"):
+        manager.commit_staged(state)
+    assert not marker.exists()
+    assert manager._last_saved_step is None
+    manager.run_synchronized = lambda _operation, callback: callback()
+    manager.commit_staged(state)
+    assert save.call_count == 2
+    assert marker.is_file()
+    with pytest.raises(RuntimeError, match="does not match"):
+        manager.commit_staged(state)
 
 
 @pytest.mark.parametrize("schema", [None, 1, 999])

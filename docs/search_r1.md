@@ -8,7 +8,7 @@ Run `launcher.py` on the host to start the trusted training container and a sibl
 Docker-in-Docker is not used. CLI instruction files use the candidate container's `/codex-home` path and must not reference the training container's `/results` path.
 Codex can read only the current question's candidate articles and search them through the shell.
 Dataset labels, other sessions, NPUs, and the Docker socket are not mounted. Each session probes isolation inside its actual candidate container before starting Codex.
-Training retains the `hyper-rl:v0.23.0.post1-code-agent-arm64` image; candidates default to the locally built
+Training uses the `hyper-rl:0.30.0-a2` image; candidates default to the locally built
 `hyper-rl-codex:0.152.1-arm64`. Use `--candidate-image` to explicitly select another verified CLI image.
 Candidate images contain only Codex, Python, and search tools, without model-inference libraries.
 Permissions and mounts remain independent; see the [image guide](../docker/README.md#independent-codex-candidate-containers-for-search-r1).

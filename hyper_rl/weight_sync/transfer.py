@@ -176,6 +176,11 @@ class WeightPublisher:
         finally:
             state.clear()
 
+    def release_before_server_stop(self, client: VLLMWeightSyncClientMixin) -> None:
+        """Release groups shared with remote workers while RPC is still available."""
+        if isinstance(self.transport, HCCLWeightTransport):
+            self.transport.release_before_server_stop(client)
+
     def close(self) -> None:
         """Release communication resources after rollout shutdown."""
         self.transport.close()

@@ -2,44 +2,129 @@
 
 **English** | [简体中文](README.zh.md)
 
-Unified execution uses
-`swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/hyper-rl:consistency-v0.30.0-cann9.2.1-arm64`.
-Its versions and local setup are documented in [Unified Execution](../docs/unified_execution_guide.md#运行环境).
-The older image below remains available for existing workflows.
+## Pull from Huawei Cloud
 
-ARM64 ordinary RL, MoE R3, Codex Agent, DeepSeek Harness, and Qwen3.5/3.8 controllers all use
-`swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/hyper-rl:v0.23.0.post1-code-agent-arm64`.
-GSM8K launch scripts, Search-R1 training containers, and RL system tests use this image by default, with explicit image overrides still available.
+Use a Linux ARM64 host with Docker and a matching Ascend driver. Check device type and availability with `npu-smi info`.
+The published images include HyperParallel, Hyper-RL, its vLLM plugin and the device patches. No wheel installation or local image build is required.
 
-## Download and Verification
+| Device | Image | Workloads |
+| --- | --- | --- |
+| Ascend 910B | `hyper-rl:0.30.0-a2` | Qwen3 native and unified, Agent controllers, Search-R1, SWE and code training |
+| Ascend 950 | `hyper-rl:0.30.0-a5` | [DeepSeek-V4.1 BF16](../hyper_rl/unified_execution/models/deepseek_v41/README.md) |
 
-The image is publicly readable without authentication:
+Use the same Bash session throughout. Set `DEVICE=a5` for Ascend 950 or `DEVICE=a2` for Ascend 910B.
+This checkout uses HyperParallel `55584f6d`. Multi-rank Qwen3 training without sequence parallelism relies on its PIK gradient reduction. Pull the matching image from SWR and refresh the local launcher tag when upgrading.
 
 ```bash
-image=swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/hyper-rl:v0.23.0.post1-code-agent-arm64
-docker pull "${image}"
-docker image inspect --format '{{.Id}} {{index .RepoDigests 0}} {{.Os}}/{{.Architecture}}' "${image}"
+DEVICE=a5
+REGISTRY=swr.cn-east-3.myhuaweicloud.com
+IMAGE="hyper-rl:0.30.0-$DEVICE"
+REMOTE="$REGISTRY/huawei-hyper-rl/${IMAGE}-hp55584f6d"
+docker pull "$REMOTE" && \
+  docker image inspect --format '{{.Id}} {{.Architecture}} {{.RepoDigests}}' "$REMOTE" && \
+  docker tag "$REMOTE" "$IMAGE"
 ```
 
-| Item | Value |
-| --------------- | ------------------------------------------------------------------------------------------------------------------- |
-| Platform | `linux/arm64`, Ascend NPU |
-| Manifest digest | `sha256:0d1e8af0cbc8eb558497958b827260fa6d9a635fc20e4ec74916587b0348731d`                                         |
-| Image ID        | `sha256:9d796c354631648532be7c5c775860dab3653359fd249423f074abf35341a2e1`                                         |
-| Size | Approximately 18.9 GB unpacked and 7.25 GB total compressed layers |
-| Training and inference | Torch `2.10.0+cpu`, torch-npu `2.10.0.post4`, CANN `9.1`, Transformers `5.5.4`, vLLM `0.23.0+empty`, vLLM-Ascend `0.23.0.post1` |
-| Numerical consistency dependencies | `batch_invariant_ops==1.0.0`, `flash-attn-npu==0.2.0b1` |
-| Agent           | Codex CLI `0.152.1`;DeepSeek Harness SDK/runtime `0.1.1rc1`                                                     |
+Check for `arm64` and compare `RepoDigests` with the table. If access is denied, run `docker login "$REGISTRY"` with a read-enabled SWR account, enter credentials at the prompt and retry.
 
-Codex uses a standalone binary package without Node.js. DeepSeek refers to the agent harness, not new model support.
-Check agent dependencies:
+| SWR tag | Manifest digest |
+| --- | --- |
+| `0.30.0-a2-hp55584f6d` | `sha256:90412f548122caab8ea4e03e5c9fc3b03d3c26ae61706e9346114ca5c10d40ba` |
+| `0.30.0-a5-hp55584f6d` | `sha256:2fcc0635a0aeb892cd08928bcf2a6cb498874547231a6a47ec209b06d16ae418` |
+
+## Run a two-device check
+
+Start in the matching Hyper-RL checkout. Reserve devices 0 and 1 for the duration of the two-step synchronous GRPO run. Adjust the host paths for your model and data.
+
+- Both recipes read `../data/gsm8k/{train,test}.parquet`. See [GSM8K](../examples/gsm8k/README.md) for the format.
+- A2 uses a full [Qwen3-4B](../examples/consistency/README.md#qwen3-4b) checkpoint and tokenizer in `../models/Qwen3-4B/`.
+- A5 uses a cropped BF16 [DS4.1 checkpoint](../hyper_rl/unified_execution/models/deepseek_v41/README.md#模型目录与配方) in `../models/ds41-hp/` and `../models/ds41-hp-paged/`. Check that the paged weights and Engram assets resolve under `/models` inside the container.
+
+Use this privileged container only on a dedicated host where you have permission. Preserve the entrypoint to load CANN and the A5 operator environment.
+Training uses ports `62400-62550` and rollout uses `62600-62799`. The hostname mapping supports local weight publication.
+
+- A2 runs with networking disabled.
+- A5 uses host networking. MegaMoE requires a running non-loopback interface for SHMEM initialization. Selecting `lo` causes `SHMEM bootstrap failed`. The example uses the default IPv4 route. If the host has multiple interfaces or lacks a default route, inspect `ip -br -4 addr show up` and set `SHMEM_UID_SOCK_IFNAME` before starting. The vLLM API still binds to `127.0.0.1`.
+
+The A5 example writes `ds41-2npu.yaml` to the results directory. It reserves 2 GiB of KV cache per worker to avoid fluctuations in free device memory during colocated startup. Explicit `kv_cache_memory_bytes` takes precedence over automatic sizing. This budget targets the four-layer short-sequence check. Reassess it for more layers, longer requests or higher concurrency.
 
 ```bash
-docker run --rm "${image}" /bin/bash -lc '
-set -e
-codex --version
-python -c "import deepseek_harness; from importlib.metadata import version; print(version(\"deepseek-harness-sdk\"))"
-'
+MODELS=$(realpath ../models)
+GSM8K=$(realpath ../data/gsm8k)
+RESULTS=$(mktemp -d "$PWD/../results-$DEVICE-XXXXXX")
+echo "$RESULTS"
+(
+set -eo pipefail
+npu-smi info
+if [[ $DEVICE == a5 ]]; then
+    nic=${SHMEM_UID_SOCK_IFNAME:-$(ip -4 route show default | awk '{for (i=1; i<NF; i++) if ($i=="dev") {print $(i+1); exit}}')}
+    if [[ -z $nic || $nic == lo ]] || ! ip -o -4 addr show up dev "$nic" scope global | grep -q 'inet '; then
+        echo "Set SHMEM_UID_SOCK_IFNAME to an active IPv4 interface" >&2
+        exit 1
+    fi
+    network=(--network host --add-host "$(hostname):127.0.0.1" -e "SHMEM_UID_SOCK_IFNAME=$nic")
+else
+    network=(--network none --hostname hyper-rl --add-host hyper-rl:127.0.0.1)
+fi
+docker run --rm -i --privileged --shm-size=64g \
+  "${network[@]}" \
+  -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
+  -v /usr/local/dcmi:/usr/local/dcmi:ro \
+  -v "$PWD:/workspace:ro" -w /workspace \
+  -v "$MODELS:/models:ro" -v "$GSM8K:/data/gsm8k:ro" -v "$RESULTS:/results" \
+  -e ASCEND_RT_VISIBLE_DEVICES=0,1 -e HCCL_DETERMINISTIC=true -e HCCL_BUFFSIZE=384 \
+  -e HCCL_IF_BASE_PORT=62400 -e HCCL_NPU_SOCKET_PORT_RANGE=62400-62550 \
+  -e HCCL_SOCKET_IFNAME=lo -e GLOO_SOCKET_IFNAME=lo \
+  -e VLLM_HOST_IP=127.0.0.1 -e VLLM_WORKER_MULTIPROC_METHOD=spawn \
+  -e OMP_NUM_THREADS=4 -e MAX_JOBS=4 -e PYTHONDONTWRITEBYTECODE=1 \
+  -e HF_HUB_OFFLINE=1 -e VLLM_NO_USAGE_STATS=1 \
+  "$IMAGE" bash -s <<'RL'
+set -eo pipefail
+export PYTHONPATH="/workspace${PYTHONPATH:+:$PYTHONPATH}"
+getent hosts "$(hostname)"
+python -c 'import torch, torch_npu, hyper_rl; print(hyper_rl.__file__, torch.npu.get_device_name(0), torch.npu.device_count())'
+if [[ $HYPER_RL_DEVICE == a5 ]]; then
+    recipe=/results/ds41-2npu.yaml
+    sed '/^    gpu_memory_utilization:/a\    kv_cache_memory_bytes: 2147483648' \
+      examples/gsm8k/configs/deepseek_v41_unified_2npu.yaml > "$recipe"
+else
+    recipe=examples/consistency/configs/qwen3_4b_rl.yaml
+fi
+torchrun --standalone --local-addr=127.0.0.1 --nproc-per-node=2 \
+  examples/consistency/scripts/run_consistency.py "$recipe" \
+  --train.max_steps=2 --audit-actions --report /results/run/consistency.json
+RL
+)
+```
+
+Require a zero exit code and inspect `$RESULTS/run/consistency.json` on the host. Expect `passed: true`, `completed_steps: 2`, positive `audited_actions` and zero `bit_mismatches` at every step.
+For regular training replace the final audit command with `torchrun --standalone --nproc-per-node=2 scripts/train_rl.py "$recipe"`. See [other topologies](../hyper_rl/unified_execution/README.md#选择配方).
+
+If vLLM reports `Error in memory profiling` and free memory increased during startup, check for other workloads allocating or releasing memory with `npu-smi info`. Start a fresh container once the devices are available.
+
+## Optional source build
+
+Use [one Dockerfile](Dockerfile) for both ARM64 targets.
+Both use Python 3.12, CANN 9.2.1, PyTorch 2.10.0, torch-npu 2.10.0.post7,
+Transformers 5.14.1, vLLM and vLLM-Ascend 0.30.0. Each image installs the Hyper-RL plugin and [shutdown patch](../hyper_rl/unified_execution/README.md#vllm-停服顺序).
+
+From the repository root, prepare **one target at a time**. Pull the matching base first or supply its verified local copy with `--build-arg BASE_IMAGE=...`.
+The [checked-in wheels](../.artifacts/manifest.json) supply HyperParallel, OmegaConf and ANTLR. Stage additional wheels under `.artifacts/runtime/` in the build checkout. Git ignores this directory.
+
+- Both targets need `peft==0.21.2` and `accelerate==1.12.0`.
+- A2 source builds require the consistency base pinned in the Dockerfile. This build used a cached copy with image ID `f139fa4776cf`. Stage the [V4 wheel](#构建-v4-补丁-wheel) for Ascend 910. The resulting image includes Codex CLI 0.152.1 and DeepSeek Harness SDK/runtime 0.1.1rc1.
+- A5 needs the [patched Hyper-Multicore wheel](../hyper_rl/unified_execution/models/deepseek_v41/README.md#950-megagate) with both host and arch35 kernels. The build compiles the BF16 Indexer using CANN development libraries. The A5 base requires additional offline packages listed in [the installation guide](../docs/installation.md#ascend-950-wheels).
+
+The build checks the selected operator wheel against its tested SHA-256. For a separately built and verified wheel, pass its approved digest with `--build-arg OP_WHEEL_SHA256=...`.
+
+```bash
+# A2
+docker build --network none -f docker/Dockerfile -t hyper-rl:0.30.0-a2 .
+
+# A5
+docker build --network none -f docker/Dockerfile --build-arg DEVICE=a5 \
+  --build-arg BASE_IMAGE=quay.io/ascend/vllm-ascend@sha256:5d6ce41217e2b8010f77efa7cb3fe7c364ab93ce435a70a8f0e839db0b9e24f8 \
+  -t hyper-rl:0.30.0-a5 .
 ```
 
 ## Independent Codex Candidate Containers for Search-R1
@@ -49,7 +134,7 @@ containing only the unmodified Codex binary, Python, Bash, Git, and required sea
 This tag is a local build artifact, not a published image address. Build it on the candidate execution host:
 
 ```bash
-docker build --network host -f docker/Dockerfile.codex \
+docker build --network host -f docker/Dockerfile.codex --build-arg AGENT_IMAGE=hyper-rl:0.30.0-a2 \
   -t hyper-rl-codex:0.152.1-arm64 docker
 ```
 
@@ -116,47 +201,15 @@ See the [code example](../examples/code/README.md#sandboxfusion-deployment) for 
 Real ST covers correct/incorrect answers, exceptions, timeouts, output limits, candidate permissions/dependencies/network, and cross-request file isolation.
 Ordinary CPU UT does not start the service. Sandbox image replacements can validate this execution contract without rerunning NPU training.
 
-## Host Requirements
-
-These requirements apply to training containers; see the code deployment guide above for sandbox isolation permissions and cgroups.
-
-- Linux ARM64, Docker, and a compatible Ascend NPU driver; `npu-smi info` must work.
-- Idle, healthy NPUs appropriate to the scenario, model/data directories, and at least 30 GB free Docker storage.
-- A matching source checkout. Launch scripts mount code, models, data, and results; they are not packaged into this image.
-
-The container entry point loads CANN; launch scripts invoke `docker/install_runtime.sh` to install RL and register the vLLM plugin.
-After manual `docker exec` or overriding `PYTHONPATH`, rerun
-`source /usr/local/Ascend/ascend-toolkit/set_env.sh` in the shell that launches the model, preserving CANN Python paths so `import acl` works.
-The eight-device GSM8K launcher prepares the native vLLM-Ascend 0.23 runtime inside the container.
-See the [Hyper-RL README](../README.md) for execution and the [ST guide](../README.md#system-tests) for system tests.
-Custom images must retain launcher `HYPER_*_IMAGE` and test `RL_ST_*_IMAGE` overrides.
-
 ## Repository Code Agent and the Qwen3.5 Family
 
-ARM64 controllers use the unified image above; [Download and Verification](#download-and-verification) defines its identity and versions.
-Runtime mounts supply source, models, and data; install the pinned Hyper wheel and RL plugin from the current checkout.
-Prepare CLI/repository images for remote amd64 task hosts separately as described in [SWE-Smith](../examples/swe_smith/README.md#image-preparation-and-identity).
-SWE-Smith candidates and graders continue using task-specific repository images; the unified training image does not replace their project dependencies.
-
-The 9B and 27B controllers are based on official `quay.io/ascend/vllm-ascend:v0.23.0.post1`.
-`Dockerfile.qwen3_8` is a minimal layer adding only pinned Codex CLI; published versions also include prepared RL dependencies and reuse the official inference stack.
-The accepted environment uses Torch 2.10.0+cpu, torch-npu 2.10.0.post4, CANN 9.1,
-Transformers 5.5.4, vLLM 0.23.0, vLLM-Ascend 0.23.0.post1, Codex CLI 0.152.1;
-SWE-Smith does not depend on the SWE-bench evaluator. Current inference uses native-vLLM; see the
-[inference runtime guide](../docs/vllm_rollout.md) for deployment requirements.
-
-The [SWE-Smith Dockerfile](../examples/swe_smith/Dockerfile) adds CLI and an independent Python standard library to the selected repository's pinned task image.
-Task images and CLI must match the host architecture. `prepare_images.py` does not pull missing images by default. Trusted controllers hold the Docker client and socket; candidates and graders
-have no network, NPU, or socket and use the same pinned image. The host Docker client may also need `libltdl.so.7`.
-
-Runtime configuration specifies models, task data, per-task image manifests, and result directories.
-Check disk space, dependency versions, and wheel and source import paths before building or launching.
+Use the A2 controller image for 9B and 27B jobs. Keep each SWE-Smith repository’s candidate and grader environments separate.
+Check tool versions, model mounts and the per-task image manifest before launch.
 
 Nonprivileged NPU controllers map required `davinci`, `davinci_manager`, `devmm_svm`, and `hisi_hdc` devices
 and mount drivers read-only. Users need device/socket group permissions, a matching UID entry, and writable home/cache directories.
 Check read access to CANN and operator directories as well. `ASCEND_RT_VISIBLE_DEVICES` uses in-container enumeration:
 if only four physical devices are mapped, container IDs are 0–3. Validate a small operator and actual device occupancy under the same user before launch.
-In the current v0.23 image, specify `ASCEND_RT_VISIBLE_DEVICES` in ascending order; nonascending lists may be detected as zero devices.
 Before model loading, ensure `torch.npu.device_count()` matches the planned count to prevent accidental CPU mesh construction after device discovery failure.
 
 Candidates and graders use `pids_limit=1024`, leaving room for CLI and pytest threads.
@@ -166,7 +219,7 @@ SWE preparation, training/resume commands, graph configuration, and acceptance b
 
 ## 构建 V4 补丁 wheel
 
-无需传递预编译 wheel，也无需修改基础镜像。从仓库根目录运行：
+发布的 A2 运行镜像已内置 V4。需要自行编译时，请确认本机已缓存构建脚本指定的基底 `f139fa4776cf`，再从仓库根目录执行。
 
 ```bash
 bash docker/build_v4_wheel.sh ../wheels/v4-build
@@ -186,16 +239,4 @@ SOURCE_DIR=/path/to/flash-attention-npu \
   bash docker/build_v4_wheel.sh ../wheels/v4-build
 ```
 
-在线构建继承宿主的 HTTP/HTTPS 代理变量。重新编译可能改变 wheel 的归档时间及二进制哈希，
-因此不要求与历史 wheel 的 SHA256 相同；使用本次构建记录中的校验和启动：
-
-```bash
-wheel_dir=$(realpath ../wheels/v4-build)
-(cd "$wheel_dir" && sha256sum --check SHA256SUMS)
-V4_WHEEL="$wheel_dir/flash_attn_npu-0.5.0+hpbi1-cp312-cp312-linux_aarch64.whl" \
-V4_WHEEL_SHA256=$(cut -d ' ' -f 1 "$wheel_dir/SHA256SUMS") \
-  bash examples/consistency/scripts/run_qwen3_moe_consistency_docker.sh
-```
-
-构建检查 native library 可加载；上面的两步 RL 示例负责验证实际训推数值一致性。
-校验和用于核对所选产物，源码与补丁身份记录在 `build.json` 中。
+将产物与 `SHA256SUMS` 对照后，把 wheel 放入 `.artifacts/runtime/` 再构建 A2 运行镜像。

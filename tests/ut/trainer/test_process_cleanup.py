@@ -24,6 +24,7 @@ from unittest.mock import MagicMock, call, patch, sentinel
 
 from hyper_rl.utils import process_cleanup as runtime
 from hyper_rl.trainer.lifecycle import RunLifecycle
+from hyper_rl.weight_sync.sync import WeightGroupReleaseError
 
 from hyper_parallel.core.dtensor import device_mesh
 from hyper_parallel.core.pipeline_parallel import _p2p
@@ -89,6 +90,18 @@ class TestDistributedTeardown(unittest.TestCase):
         runtime.destroy_process_group()
         self.destroy.assert_called_once_with()
         self._assert_caches_cleared()
+
+    def test_shared_engram_owner_outlives_worker_cleanup(self) -> None:
+        """A late worker may still need the mapping until service shutdown finishes."""
+        owner = MagicMock()
+        engine = MagicMock()
+        engine.close.side_effect = owner.cleanup.assert_not_called
+        lifecycle = RunLifecycle(rollout_engine=engine, engram_owner=owner)
+        lifecycle.close()
+        engine.close.assert_called_once()
+        lifecycle.rollout_engine = None
+        lifecycle.close()
+        owner.cleanup.assert_called_once()
 
     def test_repeated_teardown_does_not_destroy_an_absent_group(self) -> None:
         """A second cleanup after the default group is gone remains safe."""
@@ -158,6 +171,15 @@ class TestDistributedTeardown(unittest.TestCase):
         self.destroy.assert_called_once_with()
         self.assertIsNone(trainer._tracker)
         self.assertFalse(trainer._runtime_started)
+        self._assert_caches_cleared()
+
+    def test_failed_weight_release_survives_group_cleanup(self) -> None:
+        """A failed release cannot turn into a successful Trainer exit."""
+        engine = MagicMock()
+        engine.close.side_effect = WeightGroupReleaseError("incomplete group")
+        with self.assertRaisesRegex(WeightGroupReleaseError, "incomplete group"):
+            runtime.cleanup_processes(None, None, engine, True)
+        self.destroy.assert_called_once_with()
         self._assert_caches_cleared()
 
     def test_partial_initialization_closes_tracker_without_destroying_groups(self) -> None:

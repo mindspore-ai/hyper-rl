@@ -84,7 +84,7 @@ def test_16npu_moe_recipe_separates_update_and_rollout_residency(moe_config, tmp
 
     config = resolve_vllm_automatic_limits(resolve_unified_execution_config(recipe))
     validate_config(config, build_algorithm(config["algorithm"]))
-    assert config["train"]["accelerator"]["offload_during_rollout"] is True
+    assert config["train"]["offload_during_rollout"] is True
     assert config["rollout"]["vllm"]["gpu_memory_utilization"] == 0.8
     assert config["rollout"]["vllm"].get("kv_cache_memory_bytes") is None
     assert config["rollout"]["vllm"]["max_num_seqs"] == 128
@@ -101,10 +101,10 @@ def test_16npu_moe_recipe_separates_update_and_rollout_residency(moe_config, tmp
     (("rollout", "vllm", "model_implementation"), "hyper", "colocated native"),
     (("rollout", "vllm", "enable_eplb"), True, "enable_eplb"),
     (("rollout", "vllm", "enable_expert_parallel"), "true", "boolean"),
-    (("train", "accelerator", "ep"), True, "positive integer"),
-    (("train", "accelerator", "ep"), 3, "divide training world_size"),
-    (("train", "accelerator", "ep"), 1, "edp_shard requires ep"),
-    (("train", "accelerator", "edp_shard"), 0, "positive integer"),
+    (("train", "accelerator", "ep_size"), True, "positive integer"),
+    (("train", "accelerator", "ep_size"), 3, "ep_size"),
+    (("train", "accelerator", "ep_size"), 1, "edp_shard_size requires ep_size"),
+    (("train", "fsdp_config", "edp_shard_size"), 0, "positive integer"),
     (("consistency", "enabled"), True, "consistency requires schema_version"),
 ])
 def test_moe_rejects_unsupported_runtime(moe_config: dict, path: tuple, value: object, error: str) -> None:
@@ -141,24 +141,18 @@ def test_r3_derives_capture_without_changing_disabled_recipe(moe_config: dict) -
         resolve_router_replay_config(resolved)
 
 
-@pytest.mark.parametrize("ascend_version", ["0.23.0.post1", "0.30.0"])
-def test_r3_rollout_dp_and_graphs(moe_config: dict, monkeypatch, ascend_version: str) -> None:
-    """Only the V2 capture path supports this graph-mode, multi-DP recipe."""
-    monkeypatch.setattr("hyper_rl.rollout.router_capture.version", lambda _: ascend_version)
+def test_r3_rollout_dp_and_graphs(moe_config: dict) -> None:
+    """Use model runner V2 for padded, multi-DP router capture."""
     moe_config["train"]["router_replay"] = {"mode": "R3"}
     moe_config["rollout"]["vllm"]["enforce_eager"] = False
-    if ascend_version == "0.23.0.post1":
-        with pytest.raises(ValueError, match="data_parallel_size=1.*DP padding"):
-            build_runtime_config(moe_config)
-    else:
-        resolved = resolve_router_replay_config(moe_config)
-        assert resolved["rollout"]["vllm"]["enable_return_routed_experts"]
-        assert build_runtime_config(resolved).accelerator.ep_size == 2
-        engine = VLLMGenerationEngine(model=build_model_registration(resolved), config=resolved["rollout"])
-        command = engine._server_command("127.0.0.1", 8100)
-        assert "--enable-return-routed-experts" in command
-        assert "--prefill-context-parallel-size" not in command
-        assert engine._server_environment("0,1,2,3")["VLLM_USE_V2_MODEL_RUNNER"] == "1"
+    resolved = resolve_router_replay_config(moe_config)
+    assert resolved["rollout"]["vllm"]["enable_return_routed_experts"]
+    assert build_runtime_config(resolved).accelerator.ep_size == 2
+    engine = VLLMGenerationEngine(model=build_model_registration(resolved), config=resolved["rollout"])
+    command = engine._server_command("127.0.0.1", 8100)
+    assert "--enable-return-routed-experts" in command
+    assert "--prefill-context-parallel-size" not in command
+    assert engine._server_environment("0,1,2,3")["VLLM_USE_V2_MODEL_RUNNER"] == "1"
 
 
 def test_r3_rejects_enabled_distillation(moe_config: dict) -> None:

@@ -44,7 +44,7 @@ from examples.swe_smith.run_config import LOCAL_DOCKER_HOST, build_config
 _LOG = logging.getLogger(__name__)
 _LOCAL_DOCKER_SOCKET = Path(LOCAL_DOCKER_HOST.removeprefix("unix://"))
 _CONTROLLER_DOCKER = ["/usr/bin/docker", "--host", LOCAL_DOCKER_HOST]
-_DEFAULT_IMAGE = "swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/hyper-rl:v0.23.0.post1-code-agent-arm64"
+_DEFAULT_IMAGE = "hyper-rl:0.30.0-a2"
 # Importing hyper_rl.config would load Torch in the host launcher.
 _HCCL_MIN_PORT = 1024
 _HCCL_MAX_PORT = 65520
@@ -429,10 +429,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     ssh_directory = (Path(pwd.getpwuid(os.getuid()).pw_dir) / ".ssh"
                      if args.docker_host.startswith("ssh://") else None)
     if args.mode == "train":
-        accelerator = config["train"]["accelerator"]
-        expected = 1
-        for dimension in ("dp_replicate", "dp_shard", "tp", "cp", "pp"):
-            expected *= int(accelerator.get(dimension, 1))
+        expected = int(config["train"]["world_size"])
     else:
         engine = config["rollout"]["vllm"]
         expected = int(engine["tensor_parallel_size"]) * int(engine.get("data_parallel_size", 1))

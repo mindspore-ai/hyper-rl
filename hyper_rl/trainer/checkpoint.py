@@ -30,8 +30,10 @@ import torch.distributed as dist
 import yaml
 from transformers import AutoConfig
 
+from hyper_rl.config.parallel import training_layout
 from hyper_rl.reward_model.scoring import scorer_fingerprint
 from hyper_rl.utils.monitoring.config import sanitize_config
+from hyper_rl.unified_execution.models.deepseek_v41.shared_engram import include_export_tables, table_digest
 
 from hyper_parallel import SkipDTensorDispatch
 from hyper_parallel.core.distributed_checkpoint import load as dcp_load
@@ -87,9 +89,10 @@ def _rank_local_optimizer_state(value: Any) -> Any:
 
 def _optimizer_topology(config: Mapping[str, Any]) -> dict[str, int]:
     """Identify the partitioning required to restore rank-local optimizer shards."""
-    accelerator = config.get("train", {}).get("accelerator", {})
-    return {name: int(accelerator.get(name, 1)) for name in (
-        "dp_replicate", "dp_shard", "tp", "cp", "pp", "ep", "edp_shard")}
+    layout = training_layout(config.get("train", {}))
+    dimensions = ("tp_size", "cp_size", "pp_size", "ep_size", "vp_size",
+                  "dp_shard_size", "edp_shard_size", "vdp_shard_size")
+    return {"world_size": layout.world_size, **{name: getattr(layout.spec, name) for name in dimensions}}
 
 
 def _clone_shared_checkpoint_tensors(
@@ -152,6 +155,7 @@ class RLCheckpointManager:
         self.resolved_config = resolved_config
         self.run_synchronized = run_synchronized
         self._last_saved_step: Optional[int] = None
+        self._staged_step: Optional[int] = None
         self.output_dir = Path(str(config["output_dir"]))
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -222,6 +226,8 @@ class RLCheckpointManager:
             if manifest.get("distillation_fingerprint") != expected_teacher:
                 raise RuntimeError("Checkpoint distillation objective or teacher identity differs")
             self._validate_optimizer_manifest(manifest)
+            if manifest.get("engram_digest") != self._engram_digest():
+                raise RuntimeError("Checkpoint frozen Engram bytes or hash layout differ from this run")
             rank_state = checkpoint_dir / f"rank_{dist.get_rank()}"
             if not rank_state.is_dir():
                 raise RuntimeError(f"Checkpoint rank-local state is missing: {rank_state}")
@@ -238,6 +244,9 @@ class RLCheckpointManager:
                 raise RuntimeError("Checkpoint manifest step and training global_step must match nonnegative integers")
 
         self.run_synchronized("checkpoint resume preflight", validate_files)
+
+    def _engram_digest(self) -> str | None:
+        return table_digest(getattr(getattr(self.resources, "actor", None), "actor_model", None))
 
     def _teacher_fingerprint(self) -> Optional[str]:
         """Use the identity captured at startup without rereading teacher weights."""
@@ -318,6 +327,8 @@ class RLCheckpointManager:
         self.run_synchronized("checkpoint manifest invalidation", remove_manifest)
         if self._last_saved_step == step:
             self._last_saved_step = None
+        if self._staged_step == step:
+            self._staged_step = None
 
     def complete_step(self, state: Any, *, loss: float, grad_norm: float) -> None:
         """Save periodic policy state after a successfully published update."""
@@ -344,7 +355,38 @@ class RLCheckpointManager:
 
     def _save(self, state: Any) -> None:
         """Persist distributed model state and then publish RL completion metadata."""
+        self._write_payload(int(state.global_step))
+        self._commit(state)
+
+    def stage_periodic(self, step: int) -> None:
+        """Write resident shards while rollout weights are transferred but KV is still asleep."""
+        if not 0 < step < self.resources.state.max_steps or not self.will_save(step):
+            raise ValueError(f"Not an intermediate checkpoint step: {step}")
+        self._write_payload(step)
+        self._staged_step = step
+        logger.info("Staged periodic checkpoint step=%d", step)
+
+    def commit_staged(self, state: Any) -> None:
+        """Publish the completion marker only after all ranks accepted the same step."""
+        def check_ready() -> None:
+            if self._staged_step != state.global_step:
+                raise RuntimeError(
+                    f"Staged checkpoint step {self._staged_step} does not match published step {state.global_step}"
+                )
+
+        self.run_synchronized("checkpoint publication check", check_ready)
+        self._commit(state)
+        self._staged_step = None
+        logger.info("Committed periodic checkpoint step=%d", state.global_step)
+
+    def _commit(self, state: Any) -> None:
         step = int(state.global_step)
+        self._write_metadata(self.directory(step), state)
+        self._last_saved_step = step
+
+    def _write_payload(self, step: int) -> None:
+        if self._staged_step is not None:
+            raise RuntimeError(f"Checkpoint step {self._staged_step} still awaits publication")
         self.invalidate(step)
         checkpoint_dir = self.directory(step)
         checkpoint_state = {}
@@ -393,10 +435,7 @@ class RLCheckpointManager:
                 use_collectives=False,
             )
 
-        # Each rank writes independently. Publish the manifest after all writes succeed.
         self.run_synchronized("checkpoint rank-state save", save_rank_state)
-        self._write_metadata(checkpoint_dir, state)
-        self._last_saved_step = step
 
     def _export_hf(self, checkpoint_dir: Path) -> None:
         """Gather final weights through HyperAutoModel and save tokenizer assets."""
@@ -422,10 +461,12 @@ class RLCheckpointManager:
                 export_config.text_config = deepcopy(model_config)
                 export_config.text_config.architectures = [actor_architecture]
             try:
-                wrote_weights = CheckpointManager(self.resources.actor.actor_model).save_pretrained(
-                    export_dir,
-                    save_original_format=True,
-                )
+                model = self.resources.actor.actor_model
+                with include_export_tables(model):
+                    wrote_weights = CheckpointManager(model).save_pretrained(
+                        export_dir,
+                        save_original_format=True,
+                    )
             finally:
                 # Transformers serializes the dynamic HSDP class name; inference
                 # loaders need the original architecture registered for this model.
@@ -481,6 +522,7 @@ class RLCheckpointManager:
                      "reward_model_scorer": (None if "reward_model" not in self.resolved_config
                                              else scorer_fingerprint(self.resolved_config["reward_model"])),
                      "distillation_fingerprint": self._teacher_fingerprint(),
+                     "engram_digest": self._engram_digest(),
                      "optimizer_fp32_main_params": self.resolved_config.get("train", {}).get(
                          "optimizer", {}).get("fp32_main_params", False),
                      "optimizer_parallel_topology": _optimizer_topology(self.resolved_config)},
