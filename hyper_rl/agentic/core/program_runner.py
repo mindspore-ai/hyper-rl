@@ -465,7 +465,31 @@ def harness_generation_settings(
     return settings
 
 
-class HarnessRuntime:
+class VersionedProgramRuntime:
+    """Bind one collectively verified serving version to a synchronous batch."""
+
+    _label: str
+    _episode_version: int | None = None
+
+    def bind_episode_version(self, version: int) -> None:
+        """Publish an all-rank-verified policy version."""
+        if version < 0:
+            raise ValueError(f"{self._label} episode requires a valid policy version")
+        self._episode_version = int(version)
+
+    def clear_episode_version(self) -> None:
+        """Clear the policy version after an episode batch."""
+        self._episode_version = None
+
+    @property
+    def episode_version(self) -> int:
+        """Return the collectively established policy version."""
+        if self._episode_version is None:
+            raise RuntimeError(f"{self._label} episode policy version has not been established")
+        return self._episode_version
+
+
+class HarnessRuntime(VersionedProgramRuntime):
     """Own one rank-zero protocol gateway backed by the shared rollout engine."""
 
     def __init__(
@@ -536,24 +560,6 @@ class HarnessRuntime:
         if self._gateway is not None:
             self._gateway.close()
             self._gateway = None
-
-    def bind_episode_version(self, version: int) -> None:
-        """Publish an all-rank-verified policy version."""
-        if version < 0:
-            raise ValueError(f"{self._label} episode requires a valid policy version")
-        self._episode_version = int(version)
-
-    def clear_episode_version(self) -> None:
-        """Clear the policy version after an episode batch."""
-        self._episode_version = None
-
-    @property
-    def episode_version(self) -> int:
-        """Return the collectively established policy version."""
-        if self._episode_version is None:
-            raise RuntimeError(f"{self._label} episode policy version has not been established")
-        return self._episode_version
-
 
 class HarnessProgramFactory:
     """Create policy-bound external harness programs."""
