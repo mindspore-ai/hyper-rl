@@ -52,6 +52,38 @@ DeepSeek 的实现目录是 `hyper_rl/agentic/ds_harness/`，YAML 中的 runner 
 已完成的 session 仍保留一个 dummy batch row，以保证所有分布式 rank 执行相同数量的 generation collective；
 dummy 输出会被丢弃，不进入训练。
 
+#### 标准白盒的进程内快照与恢复
+
+仅在环境能恢复全部本地状态时选择此接口。环境声明非空的 `snapshot_version`，实现异步的
+`snapshot() -> bytes` 和 `restore(state: bytes) -> None`。环境负责随机数流、可恢复的工具状态和格式版本。
+会话负责原始 Token、动作掩码、采样概率、逐轮奖励、历史、策略版本及剩余预算。
+[多轮 GSM8K 示例](../examples/gsm8k/agent.py) 中，计算器在调用之间没有可变状态，因此快照载荷为空。
+
+在拥有环境的进程中，等待 `start()` 或 `apply()` 完成后、下一次生成前调用。以下示例以已启动的 GSM8K 会话为例。
+`served_version` 必须是调用方核实的当前推理策略版本。
+
+```python
+from examples.gsm8k.agent import build_gsm8k_environment
+from hyper_rl.agentic import AgentSession
+
+saved = await session.snapshot()
+replay = await AgentSession.from_snapshot(
+    saved, build_gsm8k_environment, policy_version=served_version
+)
+try:
+    transition = await replay.apply(next_action)
+finally:
+    await replay.close()
+```
+
+恢复工厂每次必须创建独立环境。恢复不会执行 `reset()`，也不会重新调用历史工具。
+普通函数或绑定方法形式的编码器必须无状态。有状态编码器应实现 `clone_for_snapshot()`，返回独立副本。
+处于工具调用中、已关闭、已结束、策略版本不一致或缺少恢复能力的会话会拒绝操作。
+外部不可逆操作无法靠会话快照撤销，禁止把这类工具当成可恢复工具。
+
+当前接口用于可信进程内回放，保留原候选身份和前缀损失掩码。不要把多个恢复结果作为独立训练候选。
+默认训练循环不自动创建快照。跨进程持久化、分支标识和仅训练分叉后动作的策略需单独实现。
+
 ### 单轮 code 环境
 
 `examples.code.agent` 注册 `code_stdio`，使用同一个 internal runner 完成一次 Python stdio 生成与远程判题。

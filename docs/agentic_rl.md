@@ -52,6 +52,40 @@ DeepSeek implementation lives in `hyper_rl/agentic/ds_harness/`; YAML runner and
 Completed sessions retain dummy batch rows so all distributed ranks execute the same number of generation collectives.
 Dummy outputs are discarded and never enter training.
 
+#### In-process snapshots for standard white-box sessions
+
+Opt in only for environments that can restore their full state. Implement the `SnapshotEnvironment` protocol with
+a nonempty `snapshot_version`, asynchronous `snapshot() -> bytes` and `restore(state: bytes) -> None`.
+The environment owns its random streams, reversible tool state and schema. The session preserves exact tokens,
+action masks, sampled probabilities, rewards, history, policy identity and budgets.
+The [multi-turn GSM8K calculator](../examples/gsm8k/agent.py) uses empty bytes because it keeps no mutable state between calls.
+
+Capture on the environment owner after `start()` or `apply()` completes and before the next generation.
+The example assumes an active GSM8K session and a caller-verified serving version.
+
+```python
+from examples.gsm8k.agent import build_gsm8k_environment
+from hyper_rl.agentic import AgentSession
+
+saved = await session.snapshot()
+replay = await AgentSession.from_snapshot(
+    saved, build_gsm8k_environment, policy_version=served_version
+)
+try:
+    transition = await replay.apply(next_action)
+finally:
+    await replay.close()
+```
+
+The factory must create a fresh environment each time. Restore skips reset and previous tools.
+Encoder functions and bound methods must be stateless. Stateful encoders implement `clone_for_snapshot()`
+and return independent copies. In-flight, closed, terminal, version-mismatched and unsupported sessions are rejected.
+Do not opt in tools with irreversible side effects.
+
+These trusted in-process snapshots preserve candidate identity and prefix masks. Do not feed multiple restores to
+training as independent candidates. The default loop takes no snapshots. Cross-process persistence, branch IDs
+and suffix-only training are outside this interface.
+
 ### Single-Turn Code Environment
 
 `examples.code.agent` registers `code_stdio`, using the same internal runner for one Python stdio generation and remote grading.

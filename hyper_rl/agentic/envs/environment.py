@@ -50,6 +50,18 @@ class Environment(Protocol):
         """Release resources owned by the episode."""
 
 
+class SnapshotEnvironment(Environment, Protocol):
+    """Opt-in environment for isolated restoration between completed turns."""
+
+    snapshot_version: str
+
+    async def snapshot(self) -> bytes:
+        """Capture local state, including randomness and reversible tool state."""
+
+    async def restore(self, state: bytes) -> None:
+        """Initialize a fresh instance without resetting or replaying side effects."""
+
+
 EnvironmentBuilder = Callable[[EpisodeContext], Environment]
 RewardFunction = Callable[[str, Any], float]
 ENVIRONMENTS = Registry[EnvironmentBuilder]("environment")
