@@ -17,6 +17,7 @@ Paths are relative to ``; `tests/ut/` is relative to the repository root.
 | Dynamic batching / DP balance | Three token-budget types, `balance_dp_tokens` | `hyper_rl/workers/input/` | Batch budget, gradient, and row-order tests |
 | Agent and actual trajectories | `agentic`, examples | `hyper_rl/agentic/`, `hyper_rl/data/` | `tests/ut/agentic/`, `data/` |
 | Python workflows | `agentic.runner=program`, `examples/gsm8k/program.py` | `hyper_rl/agentic/core/program_adapter.py` | `tests/ut/agentic/test_program_adapter.py` |
+| Mixed rollout | `agentic.runner=mixed`, `agentic.program_samples` | `hyper_rl/rollout/mixed.py` | `tests/ut/agentic/test_mixed_rollout.py` |
 | Native-vLLM | `model_implementation: native` | `hyper_rl/rollout/vllm.py`, `vllm_plugin.py` | Rollout runtime, plugin, and sampler tests |
 | full_gather IPC/HCCL | weight_sync, deployment | `hyper_rl/weight_sync/` | Transaction, transport, worker, and MoE mapping tests |
 | RM | `reward_model` | `hyper_rl/reward_model/runtime.py` | `tests/ut/reward_model/` |

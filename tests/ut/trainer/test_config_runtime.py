@@ -659,3 +659,23 @@ def test_python_program_recipe(validated_recipe):
     config["rollout"]["vllm"]["logprobs_mode"] = "processed_logprobs"
     with pytest.raises(ValueError, match="raw_logprobs"):
         validate_config(config, algorithm)
+
+
+def test_mixed_program_recipe(validated_recipe):
+    """Validate both adapters, group quotas and the synchronous admission constraint."""
+    config = validated_recipe
+    recipe = repo_root(__file__) / "examples/gsm8k/configs/qwen3_4b_gsm8k_codex_50step.yaml"
+    agentic = load_config(str(recipe), [])["agentic"]
+    agentic.update(runner="mixed", module_path="examples.gsm8k.program", program_samples=2)
+    config["agentic"] = agentic
+    config["rollout"]["num_return_sequences"] = 4
+    config["rollout"]["vllm"].update(logprobs_mode="raw_logprobs", enable_auto_tool_choice=True,
+                                     tool_call_parser="hermes")
+    algorithm = build_algorithm(config["algorithm"])
+    with pytest.raises(ValueError, match="overlap_preparation"):
+        validate_config(config, algorithm)
+    agentic["codex"]["overlap_preparation"] = False
+    validate_config(config, algorithm)
+    agentic["program_samples"] = 3
+    with pytest.raises(ValueError, match="two candidates"):
+        validate_config(config, algorithm)

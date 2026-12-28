@@ -17,6 +17,7 @@
 | 动态 batching / DP balance | 三类 token budget、`balance_dp_tokens` | `hyper_rl/workers/input/` | 分批预算、梯度、行顺序测试 |
 | Agent 及真实轨迹 | `agentic`、examples | `hyper_rl/agentic/`、`hyper_rl/data/` | `tests/ut/agentic/`、`data/` |
 | 可编程白盒 | `agentic.runner=program`, `examples/gsm8k/program.py` | `hyper_rl/agentic/core/program_adapter.py` | `tests/ut/agentic/test_program_adapter.py` |
+| 黑白盒混采 | `agentic.runner=mixed`, `agentic.program_samples` | `hyper_rl/rollout/mixed.py` | `tests/ut/agentic/test_mixed_rollout.py` |
 | native-vLLM | `model_implementation: native` | `hyper_rl/rollout/vllm.py`、`vllm_plugin.py` | rollout runtime、plugin、sampler 测试 |
 | full_gather IPC/HCCL | weight_sync、deployment | `hyper_rl/weight_sync/` | transaction、transport、worker 和 MoE 映射测试 |
 | RM | `reward_model` | `hyper_rl/reward_model/runtime.py` | `tests/ut/reward_model/` |

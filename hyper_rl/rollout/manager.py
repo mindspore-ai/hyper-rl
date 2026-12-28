@@ -18,6 +18,7 @@ from __future__ import annotations
 
 __all__ = ["CodexRolloutManager", "DeepSeekRolloutManager", "ProgramRolloutManager", "RolloutManager"]
 
+from contextlib import contextmanager
 from typing import Any, Optional, Sequence
 
 from hyper_rl.agentic import AgentRunner, ProgramAgentRunner
@@ -186,9 +187,16 @@ class _ProgramRolloutManager:
         policy_version: int = 0,
     ) -> ExperienceBatch:
         """Run external programs against one stable served policy version."""
+        with self.bound_policy(policy_version):
+            return self.agent_runner.rollout(prompt_records, policy_version)
+
+    @contextmanager
+    def bound_policy(self, policy_version: int):
+        """Guard both direct rollout and unpadded collection with the same version checks."""
         self.runtime.ensure_started()
         if getattr(self.runtime.engine, "asynchronous", False) is True:
-            return self.agent_runner.rollout(prompt_records, policy_version)
+            yield
+            return
         version_before = self.runtime.engine.generation_policy_version()
         if version_before != policy_version:
             raise RuntimeError(
@@ -199,7 +207,7 @@ class _ProgramRolloutManager:
         if self.display_name == "Codex" and self.runtime.config.get("overlap_preparation", False):
             self.runtime.set_admission_policy(version_before)
         try:
-            result = self.agent_runner.rollout(prompt_records, policy_version)
+            yield
         finally:
             if self.display_name == "Codex" and self.runtime.config.get("overlap_preparation", False):
                 self.runtime.set_admission_policy(None)
@@ -210,7 +218,6 @@ class _ProgramRolloutManager:
                 f"vLLM policy version changed while {self.display_name} was executing: "
                 f"before={version_before}, after={version_after}"
             )
-        return result
 
     def close(self) -> None:
         """Release the node-level gateway owned by this manager."""

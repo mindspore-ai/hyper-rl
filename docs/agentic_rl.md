@@ -11,7 +11,7 @@ Agentic determines how the model interacts with tasks; Hyper-RL determines how t
 
 ![Interaction architecture of Agentic RL and Hyper-RL](images/agentic_rl_architecture.svg)
 
-All four runners share the `PromptRecord → Trajectory → ExperienceBatch` contract under one `SyncTrainer`.
+All five runners share the `PromptRecord → Trajectory → ExperienceBatch` contract under one `SyncTrainer`.
 An episode may contain multiple per-call `Trajectory` objects. Rewards are episode-level; training rows preserve each actual generation context.
 
 ## Responsibility Boundaries
@@ -25,7 +25,7 @@ An episode may contain multiple per-call `Trajectory` objects. Rewards are episo
 Synchronous execution is orchestrated by `SyncTrainer` in `hyper_rl/trainer/sync.py`. `hyper_rl/trainer/build.py` constructs the rollout engine
 and selects the rollout manager using `agentic.runner`. Agentic neither bypasses Trainer nor updates model parameters directly.
 
-## Four Execution Paths
+## Five Execution Paths
 
 | `agentic.runner` | Entry point | Episode controller | Use case |
 | --- | --- | --- | --- |
@@ -33,6 +33,7 @@ and selects the rollout manager using `agentic.runner`. Agentic neither bypasses
 | `codex` | `CodexRolloutManager` → `ProgramAgentRunner` | Codex CLI program | Codex Responses protocol, shell/MCP tools |
 | `deepseek` | `DeepSeekRolloutManager` → `ProgramAgentRunner` | DeepSeek Harness program | DeepSeek Chat protocol and Harness tools |
 | `program` | `ProgramRolloutManager` → `ProgramAgentRunner` | Python `run(ctx)` | Branching, format checks and retries |
+| `mixed` | `MixedRolloutManager` | Program + Codex | Source-isolated groups in one rollout |
 
 DeepSeek implementation lives in `hyper_rl/agentic/ds_harness/`; YAML runner and subconfiguration remain `deepseek` and
 `agentic.deepseek`.
@@ -60,6 +61,34 @@ Use synchronous dense Qwen3, vLLM with `raw_logprobs` and GRPO with at least two
 `agentic.max_concurrent_episodes_per_rank` defaults to 8 and `agentic.request_timeout` to 600 HTTP timeout seconds.
 Missing calls, failed requests, incomplete evidence, nonfinite scores or policy drift fail the group.
 Load only trusted code because workflows run inside the training process.
+
+### Synchronous mixed rollout
+
+Merge these settings into a copy of the [GSM8K Codex recipe](../examples/gsm8k/configs/qwen3_4b_gsm8k_codex_50step.yaml).
+Keep its gateway, tools, grader and vLLM settings. Start with one step on an isolated eight-device system.
+
+```yaml
+agentic:
+  runner: mixed
+  module_path: examples.gsm8k.program
+  program_samples: 4
+  evaluation_source: program
+  codex:
+    overlap_preparation: false
+rollout:
+  num_return_sequences: 8
+train:
+  max_steps: 1
+```
+
+Of eight candidates per prompt, the first four run Python and the remaining four use Codex. Each source needs at
+least two candidates. Both phases run sequentially on the same synchronous dense Qwen3 policy. Single-sample evaluation
+uses `program` by default or `codex` when selected. Failure, incomplete groups or version drift reject the entire batch.
+The original prompt ID survives. GRPO normalizes rewards within each source. Raw rows are padded together once.
+Candidate quotas control sampling volume. The existing `token-mean` loss can give longer episodes more influence.
+
+Inspect `reward/{source}/mean` and `rollout/{source}/{episodes,calls,tokens}`. Multiple calls count as one episode.
+Use comparable graders for reward comparisons. Both example paths share the GSM8K grading rule.
 
 ### Internal: Framework-Driven Multi-Turn Interaction
 

@@ -23,7 +23,8 @@ import json
 import logging
 import math
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Optional, Protocol, Sequence
 
@@ -778,9 +779,23 @@ class ProgramAgentRunner:
         policy_version: int,
     ) -> ExperienceBatch:
         """Run all user programs and batch their validated trajectories."""
+        started = time.perf_counter()
+        with self.collect(prompt_records, policy_version) as trajectories:
+            return build_experience_batch(
+                trajectories=trajectories,
+                generation_seconds=time.perf_counter() - started,
+                settings=self.settings,
+                metadata={"runner": "program"},
+                mixed_policy_versions=getattr(self.engine, "asynchronous", False) is True,
+            )
+
+    @contextmanager
+    def collect(
+        self, prompt_records: Sequence[PromptRecord], policy_version: int,
+    ) -> Iterator[tuple[Trajectory, ...]]:
+        """Yield raw episodes and synchronize reconstruction and consumer errors together."""
         if not prompt_records:
             raise ValueError("ProgramAgentRunner requires at least one PromptRecord")
-        started = time.perf_counter()
         trajectories = None
         payload = None
         local_error = None
@@ -798,7 +813,6 @@ class ProgramAgentRunner:
             except Exception as error:  # pylint: disable=broad-exception-caught
                 local_error = error
         self._synchronize_failure(local_error, "agent program rollout and serialization")
-        batch = None
         local_error = None
         try:
             if callable(synchronize_payload):
@@ -809,19 +823,12 @@ class ProgramAgentRunner:
             self._validate_trajectories(trajectories, prompt_records, policy_version)
             episode_rows(trajectories)
             validate_trainability(trajectories)
-            batch = build_experience_batch(
-                trajectories=trajectories,
-                generation_seconds=time.perf_counter() - started,
-                settings=self.settings,
-                metadata={"runner": "program"},
-                mixed_policy_versions=getattr(self.engine, "asynchronous", False) is True,
-            )
+            yield trajectories
         except Exception as error:  # pylint: disable=broad-exception-caught
             local_error = error
         self._synchronize_failure(local_error, "agent program reconstruction and batching")
-        if batch is None:
-            raise RuntimeError("AgentProgram batching produced no experience")
-        return batch
+        if local_error is not None:
+            raise local_error
 
     def _synchronize_failure(self, error: Optional[Exception], operation: str) -> None:
         """Keep every TP/DP rank on the same error boundary before subsequent collectives."""
