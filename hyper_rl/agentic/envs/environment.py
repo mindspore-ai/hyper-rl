@@ -126,6 +126,7 @@ class ToolEnvironment:
             context.prompt.prompt_id != self.prompt.prompt_id
             or context.policy_version != self.episode.policy_version
             or context.sample_index != self.episode.sample_index
+            or context.branch_group_id != self.episode.branch_group_id
         ):
             raise ValueError("ToolEnvironment context does not match its registered episode")
 

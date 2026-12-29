@@ -455,6 +455,8 @@ class AgentSession:
 
     async def snapshot(self) -> SessionSnapshot:
         """Capture a nonterminal owner session without replaying model or tool calls."""
+        if self.episode_context.branch_group_id is not None:
+            raise RuntimeError("Nested branch snapshots are unsupported")
         if (not self.active or self._closed or self._snapshotting or not self._at_boundary
                 or self._replayed or self.environment is None or self.turn_count >= self.max_turns
                 or (self.remaining_token_budget is not None and self.remaining_token_budget <= 0)):
@@ -480,24 +482,43 @@ class AgentSession:
         cls, snapshot: SessionSnapshot, builder: EnvironmentBuilder, *, policy_version: int,
     ) -> "AgentSession":
         """Restore the original candidate on a fresh owner at the same policy version."""
+        return await cls._restore(snapshot, builder, policy_version)
+
+    @classmethod
+    async def restore_branch(
+        cls, snapshot: SessionSnapshot, builder: EnvironmentBuilder, *, policy_version: int,
+        group_id: str, index: int,
+    ) -> "AgentSession":
+        """Create a sibling with its own identity and the parent's decision context."""
+        if not group_id:
+            raise ValueError("Branches require a group ID")
+        return await cls._restore(snapshot, builder, policy_version, group_id, index)
+
+    @classmethod
+    async def _restore(
+        cls, snapshot: SessionSnapshot, builder: EnvironmentBuilder, policy_version: int,
+        group_id: Optional[str] = None, index: int = 0,
+    ) -> "AgentSession":
         context = _copy_context(snapshot.context)
         row = deepcopy(snapshot.trajectory)
         if (policy_version != context.policy_version or row.policy_version != policy_version
                 or row.prompt_id != context.prompt_id or row.metadata["sample_index"] != context.sample_index):
             raise ValueError("Snapshot prompt, candidate or policy version mismatch")
+        if group_id is not None:
+            context = replace(context, sample_index=index, branch_group_id=group_id)
         fresh = builder(context)
         owner = snapshot.owner()
         if owner is not None and fresh is owner.environment:
             raise ValueError("Snapshot restore requires a fresh environment")
         try:
             environment = _snapshot_environment(fresh)
-            if (type(environment) is not snapshot.environment_type
-                    or environment.snapshot_version != snapshot.environment_version):
+            actual_schema = (type(environment), environment.snapshot_version)
+            if actual_schema != (snapshot.environment_type, snapshot.environment_version):
                 raise ValueError("Snapshot environment type or schema mismatch")
             session = cls(context.prompt, environment, policy_version, context.sample_index, context.max_turns,
                           snapshot.max_observation_tokens, snapshot.max_episode_tokens, episode_context=context)
             await environment.restore(snapshot.environment_state)
-            session._restore_prefix(row, deepcopy(snapshot.results))
+            session._restore_prefix(row, snapshot.results)
             return session
         except BaseException:
             await fresh.close()
@@ -517,14 +538,21 @@ class AgentSession:
         self._router_trace = row.router_trace
         self.turns = list(row.turns)
         self.action_contents = [turn.content for turn in row.turns if turn.trainable]
-        self.turn_results = list(results)
         self.reward = row.reward
-        self.reward_components = row.reward_components
-        self.metadata = dict(row.metadata)
-        self.turn_rewards = list(self.metadata.pop("turn_rewards"))
-        self.turn_infos = list(self.metadata.pop("turn_infos"))
-        self.metadata.pop("num_actions")
-        self.metadata.pop("sample_index")
+        if self.episode_context.branch_group_id is None:
+            self.turn_results = list(deepcopy(results))
+            self.reward_components = row.reward_components
+            self.metadata = dict(row.metadata)
+            self.turn_rewards = list(self.metadata.pop("turn_rewards"))
+            self.turn_infos = list(self.metadata.pop("turn_infos"))
+            self.metadata.pop("num_actions")
+            self.metadata.pop("sample_index")
+        else:
+            # Keep cumulative reward and turn index for the environment. Diagnostics
+            # and reward components start empty so each shared transition is counted once.
+            self._action_mask_parts = [torch.zeros_like(row.action_mask)]
+            self.turns = [replace(turn, trainable=False) for turn in row.turns]
+            self.metadata = {"parent_trajectory_id": row.trajectory_id, "prefix_tokens": self._token_count}
         self._started = True
         self._at_boundary = True
 
@@ -549,14 +577,23 @@ class AgentSession:
                 await self.environment.close()
             self._closed = True
 
+    def _episode_id(self) -> str:
+        group = self.episode_context.branch_group_id
+        if group is not None:
+            return f"{group}:{self.sample_index}"
+        return f"{self.prompt.prompt_id}:{self.policy_version}:{self.sample_index}"
+
+    def _episode_reward(self) -> float:
+        return self.reward if self.episode_context.branch_group_id is None else sum(self.turn_rewards)
+
     def result(self) -> EpisodeResult:
         """Return the standard episode summary without training-plane tensors."""
         if not self._started:
             raise RuntimeError("Cannot build an EpisodeResult before reset")
         return EpisodeResult(
-            episode_id=f"{self.prompt.prompt_id}:{self.policy_version}:{self.sample_index}",
+            episode_id=self._episode_id(),
             reward=RewardResult(
-                self.reward,
+                self._episode_reward(),
                 self.reward_components,
                 {"turn_rewards": tuple(self.turn_rewards)},
             ),
@@ -579,12 +616,11 @@ class AgentSession:
         rollout_log_probs = (
             token_log_probs[1:] if self._collecting_log_probs else None
         )
+        branch_group = self.episode_context.branch_group_id
         return Trajectory(
-            trajectory_id=(
-                f"{self.prompt.prompt_id}:{self.policy_version}:{self.sample_index}"
-            ),
+            trajectory_id=self._episode_id(),
             prompt_id=self.prompt.prompt_id,
-            group_id=self.prompt.prompt_id,
+            group_id=branch_group if branch_group is not None else self.prompt.prompt_id,
             policy_version=self.policy_version,
             turns=tuple(self.turns),
             token_ids=token_ids,
@@ -594,7 +630,7 @@ class AgentSession:
             ),
             action_mask=action_mask,
             rollout_log_probs=rollout_log_probs,
-            reward=self.reward,
+            reward=self._episode_reward(),
             reward_components=dict(self.reward_components),
             done=self.done,
             truncated=self.truncated,
@@ -606,7 +642,7 @@ class AgentSession:
             metadata={
                 **self.metadata,
                 "sample_index": self.sample_index,
-                "num_actions": len(self.action_contents),
+                "num_actions": len(self.turn_rewards),
                 "turn_rewards": tuple(self.turn_rewards),
                 "turn_infos": tuple(dict(info) for info in self.turn_infos),
             },

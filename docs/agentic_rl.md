@@ -82,9 +82,35 @@ Encoder functions and bound methods must be stateless. Stateful encoders impleme
 and return independent copies. In-flight, closed, terminal, version-mismatched and unsupported sessions are rejected.
 Do not opt in tools with irreversible side effects.
 
-These trusted in-process snapshots preserve candidate identity and prefix masks. Do not feed multiple restores to
-training as independent candidates. The default loop takes no snapshots. Cross-process persistence, branch IDs
-and suffix-only training are outside this interface.
+Use `from_snapshot()` for replay. It retains the candidate identity and prefix loss mask.
+The default training loop never captures a snapshot.
+
+#### Sampling a group of continuations
+
+For local GRPO experiments, use a single-process owner with a registered, reversible environment.
+Set `runner.num_samples` at construction and use the same interaction mode and token and turn limits as the parent.
+Here `saved` is the snapshot above and `preparer` is an `ExperiencePreparer` configured for GRPO.
+
+```python
+branches = await runner.rollout_branches_async(
+    saved, snapshot_id="after-calculator-1", policy_version=served_version
+)
+targets = preparer.prepare_targets(branches)
+```
+
+Choose a distinct `snapshot_id` at each fork point within the parent episode. Reusing it reproduces the same
+group identity and, with a fixed seed, the same per-turn sampling seeds. Each builder receives the restored task
+settings, a common `EpisodeContext.branch_group_id` and a distinct zero-based `sample_index`. Isolate any
+external workspace by both identifiers. The engine must report its published version and each response's worker version.
+
+The first generation sees the exact saved tokens. Prefix actions remain visible to attention but have zero direct
+loss. The environment sees the full cumulative reward and turn index. The training reward, component totals,
+tool counters and turn diagnostics include only new transitions. Return incremental rewards so terminal scoring
+does not count earlier rewards again. Keep every sibling, including wrong answers, together through target estimation.
+A single continuation is useful for replay checks but provides no relative advantage.
+
+Setup, tool or generation failures reject the whole group. Nested forks, deferred reward models and distributed
+runners are unsupported. This explicit API does not schedule branches in the default trainer.
 
 ### Single-Turn Code Environment
 
