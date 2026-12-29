@@ -50,6 +50,18 @@ class Environment(Protocol):
         """Release resources owned by the episode."""
 
 
+class SnapshotEnvironment(Environment, Protocol):
+    """Opt-in environment for isolated restoration between completed turns."""
+
+    snapshot_version: str
+
+    async def snapshot(self) -> bytes:
+        """Capture local state, including randomness and reversible tool state."""
+
+    async def restore(self, state: bytes) -> None:
+        """Initialize a fresh instance without resetting or replaying side effects."""
+
+
 EnvironmentBuilder = Callable[[EpisodeContext], Environment]
 RewardFunction = Callable[[str, Any], float]
 ENVIRONMENTS = Registry[EnvironmentBuilder]("environment")
@@ -114,6 +126,7 @@ class ToolEnvironment:
             context.prompt.prompt_id != self.prompt.prompt_id
             or context.policy_version != self.episode.policy_version
             or context.sample_index != self.episode.sample_index
+            or context.branch_group_id != self.episode.branch_group_id
         ):
             raise ValueError("ToolEnvironment context does not match its registered episode")
 

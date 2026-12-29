@@ -14,6 +14,7 @@
 # ============================================================================
 """Token-exact tokenizer chat-template encoding for agent observations."""
 
+from copy import deepcopy
 from typing import Any, Mapping, Optional, Sequence
 
 import torch
@@ -46,6 +47,14 @@ class TokenizerChatTemplateEncoder:
         self._messages: list[dict[str, Any]] = []
         self._started = False
         self._awaiting_observation = False
+
+    def clone_for_snapshot(self) -> "TokenizerChatTemplateEncoder":
+        """Isolate template history while sharing the read-only tokenizer."""
+        encoder = TokenizerChatTemplateEncoder(self.tokenizer, self.device)
+        encoder._messages = deepcopy(self._messages)
+        encoder._started = self._started
+        encoder._awaiting_observation = self._awaiting_observation
+        return encoder
 
     @staticmethod
     def _template_role(role: str) -> str:
