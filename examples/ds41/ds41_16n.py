@@ -212,7 +212,8 @@ def _read_node_logs(directory: Path, offsets: dict) -> None:
                 if "NPUWorkspaceAllocator tried to allocate" in line:
                     sys.exit(f"Workspace allocation failed in {log}: {line.strip()[:900]}")
                 if log.name == "node0.log" and ("FLASH " in line or "Error:" in line):
-                    print(line.rstrip()[:4096 if "FLASH batch4_complete" in line else 900], flush=True)
+                    full_step = "FLASH batch4_complete" in line or "FLASH step_complete" in line
+                    print(line.rstrip()[:4096 if full_step else 900], flush=True)
                 if ("torch.distributed.elastic.multiprocessing.errors.ChildFailedError:" in line or
                         "OutOfMemoryError:" in line or "RuntimeError: NPU out of memory" in line or
                         ("torch.distributed.DistNetworkError:" in line and "EADDRINUSE" in line)):
@@ -242,6 +243,24 @@ def monitor(namespace, name, directory, seconds=1500, training=False):
                                 or any(r["questions"] != 500 for r in evaluations)):
                             sys.exit("Incomplete held-out evaluations")
                     print(f"PASS {len(reports)} four-request batches on 16 nodes / 256 ranks", flush=True)
+                    return
+                if spec.get("strict256"):
+                    steps = spec.get("strict_steps", 2)
+                    if (steps not in (2, 10) or [r["version"] for r in reports] != list(range(1, steps + 1))
+                            or spec.get("questions_per_step") != 128
+                            or not all(r.get("questions") == 128 and r.get("responses") == 1024 for r in reports)
+                            or not all(r["strict256"] and r["engine"] == "vllm" and r["tensors_per_rank"] == 964
+                                       and r["tokens"] > 1024 and r["norm"] > 0 and r["mixed_groups"] > 0
+                                       and r["changed_dense"] > 0 and r["changed_expert"] > 0
+                                       and r["bitdiff"] == r["post_publish_bitdiff"] == 0 for r in reports)):
+                        sys.exit("Invalid strict training reports")
+                    if steps == 10:
+                        tests = json.loads((directory / "evaluation.json").read_bytes())
+                        if (spec.get("eval_batches") != [0, 10] or [t["batch"] for t in tests] != [0, 10]
+                                or any(t["questions"] != 500 or t["version"] != t["batch"] for t in tests)):
+                            sys.exit("Invalid strict evaluations")
+                        print("PASS 2 held-out evaluations of 500 questions", flush=True)
+                    print(f"PASS {steps} strict GRPO updates, 16 nodes / 256 ranks", flush=True)
                     return
                 if ([r["version"] for r in reports] != [1, 2] or
                         not all(r["tokens"] > 0 and r["norm"] > 0 and (
@@ -345,6 +364,9 @@ def main():
     parser.add_argument("action", choices=["render", "check", "run", "train-check", "train"],
                         nargs="?", default="render")
     parser.add_argument("--meta", type=Path)
+    parser.add_argument("--strict-steps", type=int, choices=(2, 10), help="Strict updates (default 2)")
+    parser.add_argument("--strict256", action="store_true",
+                        help="Independent vLLM strict updates, 256 actions, Miles chat and compact EP")
     parser.add_argument("--vllm", action="store_true", help="Independent vLLM, rank-local publication, short responses")
     parser.add_argument("--native", action="store_true", help="Native Ascend V4.1 forward, measure logprob drift")
     parser.add_argument("--paged-opp", action="store_true", help="Use the private combined train-paged OPP")
@@ -368,6 +390,10 @@ def main():
     parser.add_argument("--data", type=Path, help="Mount the GSM8K Parquet directory for input checks")
     args = parser.parse_args()
     training = args.action in ("train", "train-check")
+    if args.strict_steps is not None and not args.strict256:
+        parser.error("--strict-steps requires --strict256")
+    if args.strict256 and (not args.vllm or args.native or not training):
+        parser.error("--strict256 requires --vllm train or train-check and excludes --native")
     if args.gsm8k_epoch and not args.batch4_trial:
         parser.error("--gsm8k-epoch requires --batch4-trial")
     if args.batch4_trial and not (args.native and args.full_rollout and args.offload_layers == 12
@@ -398,6 +424,8 @@ def main():
     if args.vllm and not training:
         parser.error("--vllm requires train or train-check")
     maximum = 540 if args.gsm8k_epoch else 110
+    if args.strict_steps == 10:
+        maximum = 420
     if training and (not args.model or not args.meta or not 5 <= args.minutes <= maximum):
         parser.error(f"Supply --model --data --meta and a training duration of 5 to {maximum} minutes")
     if (args.model is None) != (args.data is None):
@@ -418,7 +446,19 @@ def main():
     config = prepare_training(job, directory, args.meta, args.minutes) if training else {}
     if args.vllm:
         config["vllm"] = True
-        print("Independent vLLM TP1, EP128, two short-answer updates", flush=True)
+        if args.strict256:
+            config.update(strict256=True, prompt_format="miles_chat", compact_ep=True, pinned_spill=True,
+                          activation_offload=True, offload_layers=12)
+            config["strict_steps"] = args.strict_steps or 2
+            config["questions_per_step"] = 128
+            if config["strict_steps"] == 10:
+                config["eval_batches"] = [0, 10]
+                print("Held-out GSM8K: 500 questions at steps 0 and 10 only", flush=True)
+            print("Strict batch: 128 questions x 8 = 1024 responses, four microbatches per update", flush=True)
+            print(f"Strict independent vLLM TP1, EP128, {config['strict_steps']} Miles chat updates, 256-token cap",
+                  flush=True)
+        else:
+            print("Independent vLLM TP1, EP128, two short-answer updates", flush=True)
     if args.native:
         config.update(native=True, vllm=True)
         if args.paged_opp:
@@ -443,7 +483,7 @@ def main():
         else:
             print(f"Native Ascend V4.1 TP1 with EP128 adapter, two updates, {mode}", flush=True)
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
-    if args.batch4_trial:
+    if args.batch4_trial or args.strict256:
         # Keep all actor and engine modules together, ahead of the mounted main checkout on sys.path.
         for source in Path(__file__).resolve().parent.glob("ds41_*.py"):
             (directory / source.name).write_bytes(source.read_bytes())
@@ -463,6 +503,8 @@ def main():
             if args.native:
                 engine = "HP + native vLLM-Ascend"
             label = f"{batches} GRPO batches" if args.batch4_trial else "Two GRPO updates"
+            if args.strict256:
+                label = f"{config['strict_steps']} strict GRPO updates"
             print(f"{label}, 256 ranks, {engine}")
         else:
             print("Master + 15 workers. HCCL check only.")
@@ -487,7 +529,7 @@ def main():
 
 
 if __name__ == "__main__":
-    if "--batch4-trial" in sys.argv and ROOT != Path.cwd().resolve():
+    if ("--batch4-trial" in sys.argv or "--strict256" in sys.argv) and ROOT != Path.cwd().resolve():
         if ROOT.parent != Path.cwd().resolve() / "results":
             sys.exit("Run the batch trial from the checkout with the branch unpacked under results")
         ROOT = Path.cwd().resolve()
