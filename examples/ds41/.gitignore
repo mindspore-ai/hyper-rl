@@ -1,0 +1,14 @@
+/.validation/
+/hyper_rl/
+/results/
+/logs/
+/configs/
+*.json
+*.jsonl
+*.parquet
+*.safetensors
+*.whl
+*.log
+*.zip
+.env*
+__pycache__/
