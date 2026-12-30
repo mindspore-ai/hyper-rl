@@ -21,7 +21,7 @@ from typing import Any, Optional, Sequence, Union
 
 import torch.distributed as dist
 
-from hyper_rl.agentic.core.branches import branch_group_id, restore_branches
+from hyper_rl.agentic.core.branches import branch_group_id, fork_parents, restore_branches, validate_branch_turn
 from hyper_rl.agentic.core.chat_template import TokenizerChatTemplateEncoder
 from hyper_rl.agentic.core.session import AgentSession, SessionSnapshot
 from hyper_rl.agentic.core.types import (
@@ -464,7 +464,9 @@ class AgentRunner:
             raise RuntimeError(f"{operation} failed: {errors}")
         return results
 
-    async def _run_session_turns(self, sessions: Sequence[AgentSession]) -> float:
+    async def _run_session_turns(
+        self, sessions: Sequence[AgentSession], *, stop_after: Optional[int] = None,
+    ) -> float:
         """Run all ordinary turns, or just the remaining turns of restored local branches."""
         branched = sessions[0].episode_context.branch_group_id is not None
         start = 0
@@ -477,9 +479,26 @@ class AgentRunner:
             self._synchronize_error(local_error, "agent session start")
         else:
             start = sessions[0].turn_count
+        seconds = await self._generate_turns(sessions, start, stop_after, branched)
+        if stop_after is not None:
+            return seconds
+        local_error = None
+        try:
+            for session in sessions:
+                session.finish_max_turns()
+        except Exception as error:  # pylint: disable=W0718
+            local_error = error
+        self._synchronize_error(local_error, "agent session finalization")
+        return seconds
+
+    async def _generate_turns(
+        self, sessions: Sequence[AgentSession], start: int, stop_after: Optional[int], branched: bool,
+    ) -> float:
+        """Run a fixed distributed schedule or a local prefix or suffix under one checked policy."""
+        check_policy = branched or stop_after is not None
         generation_seconds = 0.0
         # A fixed loop count keeps collective ordering identical across ranks.
-        for _ in range(start, self.max_turns):
+        for _ in range(start, self.max_turns if stop_after is None else stop_after):
             active_before_generation = []
             request = None
             local_error = None
@@ -490,13 +509,15 @@ class AgentRunner:
             self._synchronize_error(local_error, "generation request preparation")
             if request is None:
                 raise RuntimeError("Generation request preparation failed without a synchronized error")
-            if branched:
+            if stop_after is not None and not all(active_before_generation):
+                raise RuntimeError(f"Parent finished before branch after turn {stop_after}")
+            if check_policy:
                 if not any(active_before_generation):
                     break
                 self._check_branch_policy(sessions[0].policy_version)
             prompt_length = int(request.input_ids.shape[1])
             result = self.engine.generate(request)
-            if branched and result.worker_policy_version != sessions[0].policy_version:
+            if check_policy and result.worker_policy_version != sessions[0].policy_version:
                 raise RuntimeError("Branch generation requires the snapshot worker policy version")
             local_error = None
             try:
@@ -510,13 +531,6 @@ class AgentRunner:
             except Exception as error:  # pylint: disable=W0718
                 local_error = error
             self._synchronize_error(local_error, "generation postprocessing")
-        local_error = None
-        try:
-            for session in sessions:
-                session.finish_max_turns()
-        except Exception as error:  # pylint: disable=W0718
-            local_error = error
-        self._synchronize_error(local_error, "agent session finalization")
         return generation_seconds
 
     async def _run_sessions(
@@ -561,6 +575,7 @@ class AgentRunner:
         sessions: list[AgentSession],
         prompt_records: Sequence[PromptRecord],
         policy_version: int,
+        *, one_parent: bool = False,
     ) -> None:
         """Validate a rollout request and append every sampled episode session."""
         if not prompt_records:
@@ -575,8 +590,9 @@ class AgentRunner:
                 "Rollout requested a stale or unpublished policy snapshot: "
                 f"engine={engine_version}, requested={policy_version}"
             )
+        parent_environments = set()
         for prompt in prompt_records:
-            for sample_index in range(self.num_samples):
+            for sample_index in range(1 if one_parent else self.num_samples):
                 observation_encoder = self._build_observation_encoder(prompt) if self._owns_environments else None
                 episode_context = EpisodeContext(
                     prompt=prompt,
@@ -587,11 +603,16 @@ class AgentRunner:
                     settings=environment_settings,
                     observation_encoder=observation_encoder,
                 )
+                environment = (ENVIRONMENTS.build(self.environment_name, episode_context)
+                               if self._owns_environments else None)
+                if one_parent:
+                    if id(environment) in parent_environments:
+                        raise ValueError("Parents require independent environments")
+                    parent_environments.add(id(environment))
                 sessions.append(
                     AgentSession(
                         prompt=prompt,
-                        environment=(ENVIRONMENTS.build(self.environment_name, episode_context)
-                                     if self._owns_environments else None),
+                        environment=environment,
                         policy_version=policy_version,
                         sample_index=sample_index,
                         max_turns=max_turns,
@@ -647,6 +668,50 @@ class AgentRunner:
         if getattr(self.engine, "policy_version", None) != policy_version:
             raise RuntimeError("Branch rollout requires the currently published policy version")
 
+    def _check_branch_owner(self, policy_version: int) -> None:
+        if not self._owns_environments or (dist.is_initialized() and dist.get_world_size() > 1):
+            raise RuntimeError("Branch rollout requires a single-process environment owner")
+        self._check_branch_policy(policy_version)
+        if self.environment_settings.get("defer_reward_model"):
+            raise ValueError("Branch rollout requires incremental environment rewards")
+
+    async def rollout_from_turn_async(
+        self, prompt_records: Sequence[PromptRecord], *, after_turn: int, policy_version: int,
+    ) -> ExperienceBatch:
+        """Sample one shared prefix per prompt and train a complete group of suffixes.
+
+        Args:
+            prompt_records: Unique prompts in local training order.
+            after_turn: Number of completed parent actions before the snapshot.
+            policy_version: Published version required for every parent and sibling.
+
+        Returns:
+            A prompt-major batch with prefix generation time included once.
+        """
+        self._check_branch_owner(policy_version)
+        validate_branch_turn(after_turn, self.max_turns, self.num_samples)
+        if len({prompt.prompt_id for prompt in prompt_records}) != len(prompt_records):
+            raise ValueError("Branch training requires unique prompt IDs")
+        parents: list[AgentSession] = []
+        branches: list[AgentSession] = []
+        try:
+            try:
+                self._populate_sessions(parents, prompt_records, policy_version, one_parent=True)
+                prefix_seconds = await self._run_session_turns(parents, stop_after=after_turn)
+                self._check_branch_policy(policy_version)
+                await fork_parents(
+                    parents, ENVIRONMENTS.get(self.environment_name), self.environment_name,
+                    self.num_samples, branches, turn=after_turn, policy_version=policy_version,
+                )
+            finally:
+                await self._gather_session_operations("parent cleanup", *(parent.close() for parent in parents))
+        except BaseException:
+            await self._gather_session_operations("branch cleanup", *(session.close() for session in branches))
+            raise
+        rows, seconds = await self._run_sessions(branches)
+        self._check_branch_policy(policy_version)
+        return self._build_batch(rows, prefix_seconds + seconds)
+
     async def rollout_branches_async(
         self, snapshot: SessionSnapshot, *, snapshot_id: str, policy_version: int,
     ) -> ExperienceBatch:
@@ -660,14 +725,12 @@ class AgentRunner:
         Returns:
             One batch containing all num_samples suffixes, including unsuccessful ones.
         """
-        if not self._owns_environments or (dist.is_initialized() and dist.get_world_size() > 1):
-            raise RuntimeError("Branch rollout requires a single-process environment owner")
-        self._check_branch_policy(policy_version)
+        self._check_branch_owner(policy_version)
         if (snapshot.context.max_turns != self.max_turns or snapshot.max_episode_tokens != self.max_episode_tokens
                 or snapshot.max_observation_tokens != self.max_observation_tokens
                 or snapshot.context.interaction_mode != self.interaction_mode):
             raise ValueError("Branch interaction mode and budgets must match the snapshot")
-        if self.environment_settings.get("defer_reward_model") or snapshot.context.settings.get("defer_reward_model"):
+        if snapshot.context.settings.get("defer_reward_model"):
             raise ValueError("Branch rollout requires incremental environment rewards")
         group_id = branch_group_id(self.environment_name, snapshot, snapshot_id)
         sessions: list[AgentSession] = []

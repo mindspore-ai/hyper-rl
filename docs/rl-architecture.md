@@ -10,6 +10,10 @@ Synchronous, disjoint asynchronous, and colocated asynchronous loops reside in `
 Configuration is split into schema, resolve, limits, and validate; model replacement rules are declared directly in this run's RL YAML.
 Data contracts reside in `data/`, algorithms and roles in `algorithm/` and `workers/`, generation and weight publication in `rollout/`, and CPU asynchronous protocols in `async_runtime/`.
 
+For [synchronous GRPO branching](agentic_rl.md#branching-in-synchronous-grpo-training), the builder
+passes the turn trigger only to the training manager. The internal runner owns the parent and its
+restored sessions within a single process. Publication and evaluation retain the ordinary schedule.
+
 Only native-vLLM and streaming full_gather remain, using IPC/HCCL according to deployment.
 The old consistency machinery, Hyper inference models, and direct_reshard have been removed. New checkpoints explicitly use schema 2 and are incompatible with historical snapshots.
 GRPO/PPO/GSPO, MoE, RM, Teacher, Agent, and both asynchronous modes retain their existing support matrices; directory migration does not expand support.

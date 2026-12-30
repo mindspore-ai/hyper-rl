@@ -107,6 +107,29 @@ targets = preparer.prepare_targets(branches)
 恢复、工具执行或生成发生异常时整组拒收。目前不支持嵌套分叉、延后模型评分或分布式运行。
 此接口需要显式调用，默认训练器不会调度分叉。
 
+#### 同步 GRPO 训练中的分叉
+
+使用单个训练进程和支持快照恢复的内部环境时，可将以下字段合入 GRPO 配方。选择能保持活跃到指定回合的环境。
+已有配方满足这些条件时，也可在命令行传入 `--agentic.branch_after_turn=1`。
+
+```yaml
+agentic:
+  runner: internal
+  interaction_mode: multi_turn
+  max_turns: 3
+  branch_after_turn: 1
+rollout:
+  num_return_sequences: 4
+```
+
+同一批内的提示 ID 必须唯一。训练管理器为每个提示采样一个父候选，在第一个动作和反馈结束后保存快照，
+恢复出四个独立候选。每个候选最多还能执行两次动作，沿用父会话剩余的 token 预算。
+生成时间只计一次父候选开销，动作计数、训练奖励和损失掩码只覆盖后缀。评测始终从原问题开始运行一条完整轨迹。
+
+省略 `agentic.branch_after_turn` 或设为 `null` 时使用普通采样。分叉回合必须为小于 `max_turns` 的正整数，
+每组至少两个候选。如果父候选提前作答、耗尽上下文、快照恢复失败或策略版本不一致，训练器在优化前拒收整批，
+不重试，也不混入普通样本。分叉模式不支持异步训练、外部执行器、模型奖励和蒸馏。
+
 ### 单轮 code 环境
 
 `examples.code.agent` 注册 `code_stdio`，使用同一个 internal runner 完成一次 Python stdio 生成与远程判题。

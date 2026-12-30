@@ -112,6 +112,34 @@ A single continuation is useful for replay checks but provides no relative advan
 Setup, tool or generation failures reject the whole group. Nested forks, deferred reward models and distributed
 runners are unsupported. This explicit API does not schedule branches in the default trainer.
 
+#### Branching in synchronous GRPO training
+
+For a single trainer process and a reversible internal environment, merge these fields into a GRPO recipe.
+Choose an environment that stays active through the selected turn. A compatible recipe also accepts
+`--agentic.branch_after_turn=1` on the command line.
+
+```yaml
+agentic:
+  runner: internal
+  interaction_mode: multi_turn
+  max_turns: 3
+  branch_after_turn: 1
+rollout:
+  num_return_sequences: 4
+```
+
+The training manager samples one parent per distinct prompt ID. After its first action and feedback,
+the manager takes a snapshot and restores four independent candidates. Each candidate has at most
+two more actions and inherits the parent's remaining token budget. Generation time includes the parent
+once. Action counts, training rewards and loss masks cover the suffix. Evaluation still runs one
+complete episode from the original question.
+
+Omit `agentic.branch_after_turn` or set it to `null` for ordinary sampling. The turn must be a positive
+integer below `max_turns`, with at least two candidates. An early final answer, exhausted context,
+failed restore or policy mismatch rejects the whole training batch before optimization.
+The trainer does not retry or mix in full episodes. Asynchronous training, external runners,
+model rewards and distillation are unsupported for this option.
+
 ### Single-Turn Code Environment
 
 `examples.code.agent` registers `code_stdio`, using the same internal runner for one Python stdio generation and remote grading.
