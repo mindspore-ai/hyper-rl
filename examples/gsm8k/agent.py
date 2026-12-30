@@ -14,6 +14,7 @@
 # ============================================================================
 """Config-switchable single-turn and tool-assisted GSM8K agent example."""
 
+from dataclasses import replace
 import json
 from typing import TYPE_CHECKING, Any, Awaitable, Optional, Union
 
@@ -218,6 +219,15 @@ class GSM8KMultiTurnEnvironment(_GSM8KRewardScorer, ToolEnvironment):
     """Expose calculator feedback before scoring the final answer."""
 
     snapshot_version = "gsm8k-calculator-v1"
+
+    async def step(self, action: Action, context: TurnContext) -> Transition:
+        """Report exact matches separately from cumulative parser penalties."""
+        result = await super().step(action, context)
+        if self.episode.settings.get("defer_reward_model", False):
+            return result
+        components = dict(result.info.get("reward_components", {"environment": result.reward}))
+        components["success"] = components.get("task", 0.0)
+        return replace(result, info={**result.info, "reward_components": components})
 
     async def snapshot(self) -> bytes:
         """The default calculator has no persistent state between completed calls."""

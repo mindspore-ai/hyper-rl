@@ -36,7 +36,7 @@ Paths below are relative to `` unless prefixed with `hyper_parallel/` or `tests/
 | External programs and CPU preparation | `hyper_rl/agentic/core/program_runner.py`, `hyper_rl/agentic/core/prepared_batch.py`, `hyper_rl/agentic/codex/`, `hyper_rl/agentic/ds_harness/`, `hyper_rl/agentic/mcp_server.py` | [Agentic RL](../../../docs/agentic_rl.md) |
 | Shared isolated Codex execution | `hyper_rl/agentic/codex/container_execution.py`, `hyper_rl/agentic/envs/docker_workspace.py`, `hyper_rl/agentic/core/gateway_transport.py` | [Isolation and failure contracts](../../../docs/agentic_rl.md); stdlib-only host imports |
 | Tool evidence | `hyper_rl/tool_protocol/protocol.py`, `hyper_rl/tool_protocol/xml.py`, `hyper_rl/tool_protocol/diagnostics.py` | [Failure attribution](../../../docs/agentic_rl.md#工具失败归因与收尾) |
-| GSM8K | `examples/gsm8k/agent.py`, `examples/gsm8k/configs/`, `examples/gsm8k/scripts/` | [Recipes and result scope](../../../examples/gsm8k/README.md); strict rule reward, eight-card guard |
+| GSM8K | `examples/gsm8k/agent.py`, `examples/gsm8k/configs/`, `examples/gsm8k/scripts/` | [Recipes and result scope](../../../examples/gsm8k/README.md); strict rule reward, two-turn white-box training, eight-card guard |
 | Search-R1 | `examples/search_r1/agent.py`, `examples/search_r1/container_runtime.py`, `examples/search_r1/workspace.py`, `examples/search_r1/reward.py` | [HotpotQA file search](../../../docs/search_r1.md); task-specific host handoff and citation checks |
 | Single-turn code | `examples/code/` | [Private tests and SandboxFusion](../../../examples/code/README.md) |
 | Repository Code Agent | `examples/swe_smith/` | [Recipes, images and launch](../../../examples/swe_smith/README.md), [implementation and acceptance](../../../docs/swe_smith.md) |

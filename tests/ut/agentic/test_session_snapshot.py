@@ -42,6 +42,7 @@ class Counter:
 
     async def reset(self, context):
         """Initialize an empty counter."""
+        assert context is self.context
         self.count = 0
         return Observation("start", torch.tensor([10, 11]))
 
@@ -234,15 +235,18 @@ def test_gsm8k_native_chat_history():
     class Tokenizer:
         """A template whose incremental suffix depends on the newly appended observation."""
 
-        def apply_chat_template(self, messages, **_kwargs):
+        def apply_chat_template(self, messages, **kwargs):
+            assert kwargs["enable_thinking"] is False
             return {"input_ids": [1] + [sum(map(ord, item["content"])) for item in messages] + [40]}
 
     async def run():
-        encoder = TokenizerChatTemplateEncoder(Tokenizer())
+        encoder = TokenizerChatTemplateEncoder(Tokenizer(), chat_template_kwargs={"enable_thinking": False})
         owner = _session(build_gsm8k_environment, encoder)
         await owner.start()
         tool = _action('{"tool_calls":[{"name":"calculator","arguments":{"expression":"1+1"}}]}')
         await owner.apply(tool)
+        await owner.apply(_action("not json"))
+        assert owner.reward == -0.05 and owner.reward_components["success"] == 0
         saved = await owner.snapshot()
         restored = await AgentSession.from_snapshot(saved, build_gsm8k_environment, policy_version=7)
         assert restored.episode_context.observation_encoder is not encoder
@@ -250,7 +254,8 @@ def test_gsm8k_native_chat_history():
         for session in (owner, restored):
             await session.apply(tool)
             await session.apply(_action('{"final_answer":"#### 2"}'))
-            assert session.reward == 1 and session.metadata["tool_success_count"] == 2
+            assert session.reward == 0.95 and session.metadata["tool_success_count"] == 2
+            assert session.reward_components["success"] == 1
             await session.close()
         assert torch.equal(owner.token_ids, restored.token_ids)
         assert owner.build().metadata == restored.build().metadata

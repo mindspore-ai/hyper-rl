@@ -22,9 +22,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import hyper_rl.config.validate as config_module
-from tests.support.repo_paths import repo_root
 import torch
+from hyper_parallel.distributed.mesh import DistributedSetup
+from hyper_parallel.trainer.config import normalize_distributed_setup_overrides
+
+import hyper_rl.config.validate as config_module
 from hyper_rl.algorithm import build_algorithm
 from hyper_rl.config.limits import resolve_vllm_automatic_limits
 from hyper_rl.config.loader import load_config
@@ -33,9 +35,7 @@ from hyper_rl.config.schema import build_model_registration, uses_colocated_vllm
 from hyper_rl.config.validate import validate_config
 from hyper_rl.trainer.build import _TrainerBuilder
 from hyper_rl.workers.engine.model import resolve_vllm_model
-
-from hyper_parallel.distributed.mesh import DistributedSetup
-from hyper_parallel.trainer.config import normalize_distributed_setup_overrides
+from tests.support.repo_paths import repo_root
 
 
 @pytest.fixture(name="validated_recipe")
@@ -102,6 +102,10 @@ def _validated_recipe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
         (("rollout", "vllm", "server_hccl_if_base_port"), 62000, "configured together"),
         (("evaluation", "max_samples"), 0, "max_samples must be positive"),
         (("evaluation", "ignore_eos"), 1, "ignore_eos must be a boolean"),
+        (("train", "learning_gate", "require_mixed_group"), "yes", "must be a boolean"),
+        (("train", "learning_gate", "min_gradient_norm"), float("nan"), "min_gradient_norm"),
+        (("agentic", "chat_template_kwargs"), {"tokenize": False}, "cannot override"),
+        (("agentic", "chat_template_kwargs"), {"enable_thinking": False}, "requires internal"),
         (("train", "learning_gate", "max_step"), True, "positive integer or null"),
     ],
 )
@@ -159,6 +163,24 @@ def test_config_accepts_optional_model_init_threads_and_rejects_boolean(validate
     validated_recipe["train"]["model_init_cpu_threads"] = True
     with pytest.raises(ValueError, match="model_init_cpu_threads.*positive integer"):
         validate_config(validated_recipe, algorithm)
+
+
+def test_whitebox_recipe(validated_recipe: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Validate the shipped eight-device recipe against temporary model metadata."""
+    recipe = repo_root(__file__) / "examples/gsm8k/configs/qwen3_4b_gsm8k_whitebox_50step.yaml"
+    config = load_config(str(recipe), [])
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", ",".join(map(str, range(8))))
+    config["model"].update(validated_recipe["model"])
+    for field in ("train_path", "test_path"):
+        config["data"][field] = validated_recipe["data"][field]
+    config = resolve_vllm_automatic_limits(config)
+    validate_config(config, build_algorithm(config["algorithm"]))
+    agent = config["agentic"]
+    assert agent["chat_template_kwargs"] == config["data"]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert agent["max_turns"] == 2 and agent["max_observation_tokens"] == agent["max_episode_tokens"]
+    assert config["train"]["learning_gate"]["require_mixed_group"] is True
+    assert config["train"]["checkpoint"]["save_final"] and not config["train"]["checkpoint"]["save_steps"]
+    assert config["evaluation"]["before_train"] and config["evaluation"]["at_end"]
 
 
 def test_colocated_reward_model_config_rejects_conflicts(

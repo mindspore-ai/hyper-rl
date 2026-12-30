@@ -136,7 +136,9 @@ class AgentRunner:
             return self._encode_observation
         input_ids = prompt.metadata.get("input_ids")
         device = None if input_ids is None else input_ids.device
-        return TokenizerChatTemplateEncoder(self.tokenizer, device=device)
+        return TokenizerChatTemplateEncoder(
+            self.tokenizer, device=device, chat_template_kwargs=environment_settings.get("chat_template_kwargs"),
+        )
 
     def _left_pad_sessions(
         self,
