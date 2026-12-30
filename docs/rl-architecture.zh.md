@@ -11,7 +11,8 @@
 数据合同在 `data/`，算法和角色在 `algorithm/`、`workers/`，生成与权重发布在 `rollout/`，CPU 异步协议在 `async_runtime/`。
 
 [同步 GRPO 分叉](agentic_rl.zh.md#同步-grpo-训练中的分叉)由组装层仅向训练管理器传入触发回合。
-内部执行器在同一进程内管理父会话和恢复的分支。策略发布和评测沿用原有调度。
+每个 TP × CP 组由请求所属进程管理父会话和整组分支环境，其余进程回放状态转移。
+所有进程在优化前同步失败信息。策略发布和评测沿用原有调度。
 
 仅保留 native-vLLM 和流式 full_gather，按部署选择 IPC/HCCL。
 旧 consistency、Hyper 推理模型和 direct_reshard 已删除；新版 checkpoint 显式采用 schema 2，不兼容历史快照。

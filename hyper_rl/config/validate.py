@@ -891,7 +891,7 @@ def _validate_accelerator_options(
 
 
 def _validate_branch_training(config: Mapping[str, Any], algorithm: RLAlgorithm) -> None:
-    """Restrict automatic snapshots to the validated local synchronous objective."""
+    """Keep automatic snapshots on the synchronous internal GRPO path."""
     agent = required_mapping(config, "agentic")
     turn = agent.get("branch_after_turn")
     if turn is None:
@@ -899,8 +899,6 @@ def _validate_branch_training(config: Mapping[str, Any], algorithm: RLAlgorithm)
     validate_branch_turn(turn, int(agent.get("max_turns", 0)), config["rollout"].get("num_return_sequences"))
     if agent.get("runner", "internal") != "internal" or algorithm.name != "grpo":
         raise ValueError("agentic.branch_after_turn requires internal GRPO")
-    if _trainer_world_size(config["train"]["accelerator"]) != 1:
-        raise ValueError("agentic.branch_after_turn requires single-process training")
     if "reward_model" in config or parse_distillation_config(config.get("distillation")).enabled:
         raise ValueError("agentic.branch_after_turn requires incremental environment rewards without distillation")
 

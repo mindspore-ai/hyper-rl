@@ -12,14 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""One local comparison group sampled from a trusted session snapshot."""
+"""Complete local GRPO groups with a single environment owner per TP/CP mesh."""
 
 import json
-from typing import Optional, Sequence
+from typing import Any, Optional, Sequence
+
+import torch.distributed as dist
 
 from hyper_rl.agentic.core.session import AgentSession, SessionSnapshot
 from hyper_rl.agentic.core.types import EpisodeContext
 from hyper_rl.agentic.envs.environment import Environment, EnvironmentBuilder
+from hyper_rl.data.contracts import PromptRecord, Trajectory
 
 
 def validate_branch_turn(turn: int, max_turns: int, count: int) -> None:
@@ -50,17 +53,49 @@ async def restore_branches(
         ))
 
 
-def branch_group_id(environment: str, snapshot: SessionSnapshot, snapshot_id: str) -> str:
+def branch_group_id(environment: str, context: EpisodeContext, snapshot_id: str) -> str:
     """Keep parent, policy and caller-assigned snapshot identity unambiguous even with embedded delimiters."""
     if not isinstance(snapshot_id, str) or not snapshot_id.strip():
         raise ValueError("Branches require a nonempty snapshot_id")
-    context = snapshot.context
     return json.dumps(["internal", environment, context.prompt_id, context.policy_version,
                        context.sample_index, snapshot_id], separators=(",", ":"))
 
 
+def check_branch_layout(parents: Sequence[AgentSession], owner: bool, schedule: tuple) -> None:
+    """Agree on the collective schedule and one owner per ordered prompt set before reset."""
+    if not dist.is_initialized() or dist.get_world_size() == 1:
+        if not owner:
+            raise RuntimeError("Branch rollout requires an environment owner")
+        return
+    ids = tuple(parent.prompt.prompt_id for parent in parents)
+    layouts: list[Any] = [None] * dist.get_world_size()
+    dist.all_gather_object(layouts, (schedule, ids, owner))
+    if any(plan != schedule or len(prompts) != len(ids) for plan, prompts, _ in layouts):
+        raise RuntimeError("Branch schedule, batch size or policy version differs across ranks")
+    owners = [prompts for _, prompts, owns in layouts if owns]
+    owned_ids = [prompt_id for prompts in owners for prompt_id in prompts]
+    if len(set(owned_ids)) != len(owned_ids) or any(prompts not in owners for _, prompts, _ in layouts):
+        raise RuntimeError("Distributed branches require unique prompt IDs across owners and ordered replicas")
+
+
+def check_branch_rows(
+    rows: Sequence[Trajectory], prompts: Sequence[PromptRecord], count: int, policy_version: int,
+) -> None:
+    """Reject partial, reordered or stale groups before any rank computes GRPO advantages."""
+    if len(rows) != len(prompts) * count:
+        raise RuntimeError("Incomplete branch batch")
+    for offset, row in enumerate(rows):
+        group, index = divmod(offset, count)
+        if (row.prompt_id != prompts[group].prompt_id or row.metadata["sample_index"] != index
+                or row.group_id != rows[group * count].group_id or not row.group_id
+                or row.policy_version != policy_version or row.worker_policy_version != policy_version):
+            raise RuntimeError("Invalid branch group or worker policy version")
+    if len({row.group_id for row in rows}) != len(prompts):
+        raise RuntimeError("Distinct prompts must have distinct branch groups")
+
+
 async def fork_parents(
-    parents: Sequence[AgentSession], builder: EnvironmentBuilder, environment: str, count: int,
+    parents: Sequence[AgentSession], builder: Optional[EnvironmentBuilder], environment: str, count: int,
     sessions: list[AgentSession], *, turn: int, policy_version: int,
 ) -> None:
     """Restore complete groups in prompt order with no shared parent or sibling environments."""
@@ -69,8 +104,12 @@ async def fork_parents(
         if not parent.active or parent.turn_count != turn or parent.remaining_token_budget == 0:
             raise RuntimeError(f"Parent {parent.prompt.prompt_id!r} cannot branch after turn {turn}")
     for parent in parents:
+        group_id = branch_group_id(environment, parent.episode_context, f"turn-{turn}")
+        if builder is None:
+            sessions.extend(parent.fork_replica(group_id, index) for index in range(count))
+            continue
         snapshot = await parent.snapshot()
         await restore_branches(
             snapshot, builder, count, sessions, policy_version=policy_version,
-            group_id=branch_group_id(environment, snapshot, f"turn-{turn}"), reserved=reserved,
+            group_id=group_id, reserved=reserved,
         )

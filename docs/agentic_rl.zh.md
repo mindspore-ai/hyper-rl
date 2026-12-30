@@ -109,7 +109,7 @@ targets = preparer.prepare_targets(branches)
 
 #### 同步 GRPO 训练中的分叉
 
-使用单个训练进程和支持快照恢复的内部环境时，可将以下字段合入 GRPO 配方。选择能保持活跃到指定回合的环境。
+使用支持快照恢复的内部环境时，可将以下字段合入同步 GRPO 配方。选择能保持活跃到指定回合的环境。
 已有配方满足这些条件时，也可在命令行传入 `--agentic.branch_after_turn=1`。
 
 ```yaml
@@ -129,6 +129,26 @@ rollout:
 省略 `agentic.branch_after_turn` 或设为 `null` 时使用普通采样。分叉回合必须为小于 `max_turns` 的正整数，
 每组至少两个候选。如果父候选提前作答、耗尽上下文、快照恢复失败或策略版本不一致，训练器在优化前拒收整批，
 不重试，也不混入普通样本。分叉模式不支持异步训练、外部执行器、模型奖励和蒸馏。
+
+分布式训练时，各数据并行组处理不同的提示。训练端每个 TP × CP 组的首个进程负责运行父环境、
+保存快照并恢复全部 K 个候选。其他进程按序回放观测和状态转移，快照和工具句柄只保留在负责执行的进程上。
+不同执行进程之间的提示 ID 必须唯一。所有进程在采样前核对分叉回合、组大小和策略版本。
+即使本地候选全部结束，该进程仍参与余下的集合通信。任何一个父候选无法分叉时，全体进程拒绝本次更新。
+
+[八进程测试](../tests/st/test_distributed_branches.py)覆盖 DP8 和 DP2 × TP2 × CP2，两者的 vLLM 均使用 DP4 × TP2。
+Qwen3 训练端启用 CP 时，采用 [unified V4 配方](../examples/consistency/configs/qwen3_4b_rl.yaml)，
+在 `train.accelerator` 下设置 `dp_shard=2`、`tp=2` 和 `cp=2`。原生 Qwen3 要求 CP1。
+测试自带可恢复环境，单轮 GSM8K 评分器无法分叉。
+
+在仓库根目录运行 Gloo 测试。第二条命令需单独在已安装固定 wheel 和 V4 算子的昇腾运行环境中执行，
+并准备 Qwen3-4B 权重和 GSM8K 训练、测试集 Parquet 文件。合成后缀得分用于检查梯度和策略发布，任务准确率需另行评测。
+
+```bash
+PYTHONPATH="$PWD" python -m pytest -q tests/st/test_distributed_branches.py::test_distributed_branches
+
+RL_ST_MODEL=/models/Qwen3-4B RL_ST_DATA=/data RL_ST_DEVICES=0,1,2,3,4,5,6,7 RL_ST_BACKEND=host \
+  python -m pytest -q tests/st/test_distributed_branches.py -k test_branch_training
+```
 
 ### 单轮 code 环境
 

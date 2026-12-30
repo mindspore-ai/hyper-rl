@@ -494,6 +494,18 @@ class AgentSession:
             raise ValueError("Branches require a group ID")
         return await cls._restore(snapshot, builder, policy_version, group_id, index)
 
+    def fork_replica(self, group_id: str, index: int) -> "AgentSession":
+        """Fork a replayed TP/CP prefix without accessing the owner's environment state."""
+        if (self.environment is not None or not self._replayed or not self._at_boundary
+                or self._closed or not self.active or self.episode_context.branch_group_id is not None):
+            raise RuntimeError("Branch replica requires an active replayed parent")
+        context = replace(self.episode_context, sample_index=index, branch_group_id=group_id)
+        replica = AgentSession(self.prompt, None, self.policy_version, index, self.max_turns,
+                               self.max_observation_tokens, self.max_episode_tokens, episode_context=context)
+        replica._restore_prefix(self.build(), tuple(self.turn_results))
+        replica._replayed = True
+        return replica
+
     @classmethod
     async def _restore(
         cls, snapshot: SessionSnapshot, builder: EnvironmentBuilder, policy_version: int,

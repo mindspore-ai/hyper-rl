@@ -23,6 +23,7 @@ import torch
 
 from examples.gsm8k.agent import build_gsm8k_environment
 from hyper_rl.agentic import AgentRunner, AgentSession, Observation
+from hyper_rl.agentic.core.branches import check_branch_rows
 from hyper_rl.agentic.envs.environment import ENVIRONMENTS
 from hyper_rl.algorithm.loss import GRPOAlgorithm, GRPOConfig
 from hyper_rl.data.contracts import Message, PromptRecord
@@ -375,3 +376,65 @@ def test_parent_close_failure_cleans_restored_siblings():
         manager.generate(_prompts(), policy_version=7)
     assert len(owners) == 6 and all(owner.closed for owner in owners)
     assert len(manager.agent_runner.engine.requests) == 1
+
+
+def test_cancelled_restore_closes_parents_and_partial_group() -> None:
+    """A cancelled second restore must release the first sibling before propagating cancellation."""
+    manager = _training_manager([(1, 2)])
+    owners = []
+
+    class CancelRestore(Counter):
+        """Cancel after one sibling has been registered."""
+
+        async def restore(self, state: bytes) -> None:
+            if self.context.sample_index == 1:
+                raise asyncio.CancelledError()
+            await super().restore(state)
+
+    def create(context):
+        owners.append(CancelRestore(context))
+        return owners[-1]
+
+    with patch.object(ENVIRONMENTS, "get", return_value=create), pytest.raises(asyncio.CancelledError):
+        asyncio.run(manager.agent_runner.rollout_from_turn_async(_prompts(), policy_version=7, after_turn=1))
+    assert len(owners) == 4 and all(owner.closed for owner in owners)
+
+
+def test_replica_uses_replayed_prefix_without_environment() -> None:
+    """A peer can condition on the owner's tokens without gaining a snapshot or tool access."""
+    async def run():
+        parent = _session()
+        replica = _session(builder=lambda _: None)
+        await replica.start(await parent.start())
+        replica.record_worker_policy_version(7)
+        await replica.apply(_action("2"), await parent.apply(_action("2")))
+        with pytest.raises(RuntimeError, match="replayed parent"):
+            parent.fork_replica("group", 0)
+        child = replica.fork_replica("group", 1)
+        assert child.environment is None and child.turn_context.cumulative_reward == 0.2
+        assert child.remaining_token_budget == parent.remaining_token_budget
+        with pytest.raises(RuntimeError, match="replayed parent"):
+            child.fork_replica("nested", 0)
+        await child.apply(_action("4"), await parent.apply(_action("4")))
+        row = child.build()
+        assert row.group_id == "group" and row.reward == pytest.approx(0.6)
+        assert row.action_mask.sum() == 2 and not row.action_mask[:5].any()
+        assert replica.turn_count == 1
+        for session in (child, replica, parent):
+            await session.close()
+
+    asyncio.run(run())
+
+
+def test_branch_groups_reject_partial_reordered_stale_or_merged_rows() -> None:
+    """Validate local grouping after distributed generation and before experience preparation."""
+    manager = _training_manager([(1, 2), (5, 6, 4, 5)])
+    prompts = _prompts()
+    with patch.object(ENVIRONMENTS, "get", return_value=Counter):
+        rows = manager.generate(prompts, policy_version=7).trajectories
+    first, second, third, fourth = rows
+    merged = [replace(row, group_id=first.group_id) for row in rows]
+    stale = replace(first, policy_version=6, worker_policy_version=6)
+    for invalid in (rows[:-1], [second, first, third, fourth], [stale, second, third, fourth], merged):
+        with pytest.raises(RuntimeError, match="branch"):
+            check_branch_rows(invalid, prompts, 2, 7)

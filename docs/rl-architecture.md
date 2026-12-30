@@ -11,8 +11,9 @@ Configuration is split into schema, resolve, limits, and validate; model replace
 Data contracts reside in `data/`, algorithms and roles in `algorithm/` and `workers/`, generation and weight publication in `rollout/`, and CPU asynchronous protocols in `async_runtime/`.
 
 For [synchronous GRPO branching](agentic_rl.md#branching-in-synchronous-grpo-training), the builder
-passes the turn trigger only to the training manager. The internal runner owns the parent and its
-restored sessions within a single process. Publication and evaluation retain the ordinary schedule.
+passes the turn trigger only to the training manager. Each TP × CP request owner holds the parent
+and its complete group of restored environments. Peers replay transitions and all ranks synchronize
+failures before optimization. Publication and evaluation retain the ordinary schedule.
 
 Only native-vLLM and streaming full_gather remain, using IPC/HCCL according to deployment.
 The old consistency machinery, Hyper inference models, and direct_reshard have been removed. New checkpoints explicitly use schema 2 and are incompatible with historical snapshots.

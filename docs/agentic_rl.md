@@ -114,7 +114,7 @@ runners are unsupported. This explicit API does not schedule branches in the def
 
 #### Branching in synchronous GRPO training
 
-For a single trainer process and a reversible internal environment, merge these fields into a GRPO recipe.
+For a reversible internal environment, merge these fields into a synchronous GRPO recipe.
 Choose an environment that stays active through the selected turn. A compatible recipe also accepts
 `--agentic.branch_after_turn=1` on the command line.
 
@@ -139,6 +139,30 @@ integer below `max_turns`, with at least two candidates. An early final answer, 
 failed restore or policy mismatch rejects the whole training batch before optimization.
 The trainer does not retry or mix in full episodes. Asynchronous training, external runners,
 model rewards and distillation are unsupported for this option.
+
+With distributed training, each data-parallel rank processes different prompts. The first rank in
+each training TP × CP group runs the parent environment, takes its snapshot and restores all K siblings.
+Peers replay the ordered observations and transitions. Snapshots and tool handles stay on the owner.
+Prompt IDs must be unique across owners. All ranks agree on the fork turn, group size and policy version
+before sampling. Even ranks whose candidates finish early participate in the remaining collective calls.
+If one parent cannot fork, all ranks reject the update.
+
+The [eight-rank tests](../tests/st/test_distributed_branches.py) cover DP8 and DP2 × TP2 × CP2.
+Both use vLLM DP4 × TP2. For Qwen3 training with CP, use the
+[unified V4 recipe](../examples/consistency/configs/qwen3_4b_rl.yaml) with
+`train.accelerator.dp_shard=2`, `tp=2` and `cp=2`. Native Qwen3 requires CP1.
+The tests supply their own reversible environment. A single-turn GSM8K scorer cannot fork.
+
+Run the Gloo contract from the repository root. Run the second command separately inside the
+configured Ascend runtime with the pinned wheel, V4 kernels, Qwen3-4B weights and GSM8K Parquet splits.
+The synthetic suffix score checks gradients and policy publication. Measure task accuracy separately.
+
+```bash
+PYTHONPATH="$PWD" python -m pytest -q tests/st/test_distributed_branches.py::test_distributed_branches
+
+RL_ST_MODEL=/models/Qwen3-4B RL_ST_DATA=/data RL_ST_DEVICES=0,1,2,3,4,5,6,7 RL_ST_BACKEND=host \
+  python -m pytest -q tests/st/test_distributed_branches.py -k test_branch_training
+```
 
 ### Single-Turn Code Environment
 

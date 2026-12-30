@@ -22,7 +22,7 @@ from typing import Any
 
 import yaml
 
-from .st_cases import GRPO_MOE
+from .st_cases import BRANCH_CASES, GRPO_MOE
 
 
 def require(condition: bool, message: str) -> None:
@@ -88,6 +88,8 @@ def validate_phase(output: Path, case: Any, phase: int) -> None:
     critic_changed = False
     for step in steps:
         step_changed, step_critic_changed = _validate_step_row(rows[step], step, case)
+        if case in BRANCH_CASES:
+            _validate_branch_step(rows[step], case)
         changed |= step_changed
         critic_changed |= step_critic_changed
     if case == GRPO_MOE:
@@ -106,6 +108,16 @@ def validate_phase(output: Path, case: Any, phase: int) -> None:
         require(critic_changed, "No non-zero Critic update")
     if case.resume or case.name.startswith("reward-model-"):
         _validate_checkpoint(output, case, steps)
+
+
+def _validate_branch_step(row: dict[str, float], case: Any) -> None:
+    """Check unique logical groups and trainable suffix tokens after publication."""
+    groups = 2 * case.dp_shard
+    require(row.get("rollout/sequence_count") == groups * 4, "Incorrect logical branch count")
+    require(0 <= row["reward/zero_std_groups"] < groups, "No mixed branch group")
+    require(0 <= row["reward/min"] < row["reward/max"] <= 1, "Prefix reward leaked into suffixes")
+    require(row["train/gradient_norm"] > 0, "Missing branch gradient")
+    require(row["train/valid_tokens"] == row["rollout/generated_tokens"], "Branch token count mismatch")
 
 
 def _validate_reward_service_evidence(output: Path, phase: int, rows: dict, steps: tuple) -> None:

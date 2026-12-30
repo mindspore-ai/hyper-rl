@@ -21,7 +21,9 @@ from typing import Any, Optional, Sequence, Union
 
 import torch.distributed as dist
 
-from hyper_rl.agentic.core.branches import branch_group_id, fork_parents, restore_branches, validate_branch_turn
+from hyper_rl.agentic.core.branches import (
+    branch_group_id, check_branch_layout, check_branch_rows, fork_parents, restore_branches, validate_branch_turn,
+)
 from hyper_rl.agentic.core.chat_template import TokenizerChatTemplateEncoder
 from hyper_rl.agentic.core.session import AgentSession, SessionSnapshot
 from hyper_rl.agentic.core.types import (
@@ -35,6 +37,7 @@ from hyper_rl.agentic.envs.environment import ENVIRONMENTS
 from hyper_rl.data.experience import build_experience_batch
 from hyper_rl.data.contracts import ExperienceBatch, PromptRecord, Trajectory, resize_router_trace
 from hyper_rl.rollout.base import GenerationEngine, GenerationRequest, GenerationSettings
+from hyper_rl.weight_sync.sync import synchronize_error
 
 
 def _canonical_row_seed(
@@ -452,8 +455,8 @@ class AgentRunner:
         synchronize = getattr(self.engine, "synchronize_error", None)
         if synchronize is not None:
             synchronize(local_error, operation)
-        elif local_error is not None:
-            raise local_error
+        else:
+            synchronize_error(local_error, operation)
 
     @staticmethod
     async def _gather_session_operations(operation: str, *coroutines: Any) -> list[Any]:
@@ -491,11 +494,25 @@ class AgentRunner:
         self._synchronize_error(local_error, "agent session finalization")
         return seconds
 
+    def _generate_branch_step(self, request: GenerationRequest, version: int) -> Any:
+        """Finish version checks on all ranks before the next environment collective."""
+        local_error = None
+        result = None
+        try:
+            result = self.engine.generate(request)
+            if result.worker_policy_version != version:
+                raise RuntimeError("Branch generation requires the snapshot worker policy version")
+        except Exception as error:  # pylint: disable=W0718
+            local_error = error
+        self._synchronize_error(local_error, "branch worker version")
+        return result
+
     async def _generate_turns(
         self, sessions: Sequence[AgentSession], start: int, stop_after: Optional[int], branched: bool,
     ) -> float:
         """Run a fixed distributed schedule or a local prefix or suffix under one checked policy."""
         check_policy = branched or stop_after is not None
+        local_branch = branched and not (dist.is_initialized() and dist.get_world_size() > 1)
         generation_seconds = 0.0
         # A fixed loop count keeps collective ordering identical across ranks.
         for _ in range(start, self.max_turns if stop_after is None else stop_after):
@@ -504,21 +521,20 @@ class AgentRunner:
             local_error = None
             try:
                 active_before_generation, request = self._prepare_generation_request(sessions)
+                if stop_after is not None and not all(active_before_generation):
+                    raise RuntimeError(f"Parent finished before branch after turn {stop_after}")
+                if check_policy:
+                    self._check_branch_policy(sessions[0].policy_version)
             except Exception as error:  # pylint: disable=W0718
                 local_error = error
             self._synchronize_error(local_error, "generation request preparation")
             if request is None:
                 raise RuntimeError("Generation request preparation failed without a synchronized error")
-            if stop_after is not None and not all(active_before_generation):
-                raise RuntimeError(f"Parent finished before branch after turn {stop_after}")
-            if check_policy:
-                if not any(active_before_generation):
-                    break
-                self._check_branch_policy(sessions[0].policy_version)
+            if local_branch and not any(active_before_generation):
+                break
             prompt_length = int(request.input_ids.shape[1])
-            result = self.engine.generate(request)
-            if check_policy and result.worker_policy_version != sessions[0].policy_version:
-                raise RuntimeError("Branch generation requires the snapshot worker policy version")
+            result = (self._generate_branch_step(request, sessions[0].policy_version)
+                      if check_policy else self.engine.generate(request))
             local_error = None
             try:
                 generation_seconds += result.generation_seconds
@@ -605,7 +621,7 @@ class AgentRunner:
                 )
                 environment = (ENVIRONMENTS.build(self.environment_name, episode_context)
                                if self._owns_environments else None)
-                if one_parent:
+                if one_parent and self._owns_environments:
                     if id(environment) in parent_environments:
                         raise ValueError("Parents require independent environments")
                     parent_environments.add(id(environment))
@@ -630,7 +646,7 @@ class AgentRunner:
         """Synchronize setup failure and close every environment created so far."""
         try:
             self._synchronize_error(local_error, "rollout setup")
-        except Exception as setup_error:  # pylint: disable=W0718
+        except (Exception, asyncio.CancelledError) as setup_error:  # pylint: disable=W0718
             cleanup_error = None
             try:
                 await self._gather_session_operations(
@@ -668,9 +684,7 @@ class AgentRunner:
         if getattr(self.engine, "policy_version", None) != policy_version:
             raise RuntimeError("Branch rollout requires the currently published policy version")
 
-    def _check_branch_owner(self, policy_version: int) -> None:
-        if not self._owns_environments or (dist.is_initialized() and dist.get_world_size() > 1):
-            raise RuntimeError("Branch rollout requires a single-process environment owner")
+    def _check_branch_settings(self, policy_version: int) -> None:
         self._check_branch_policy(policy_version)
         if self.environment_settings.get("defer_reward_model"):
             raise ValueError("Branch rollout requires incremental environment rewards")
@@ -688,29 +702,48 @@ class AgentRunner:
         Returns:
             A prompt-major batch with prefix generation time included once.
         """
-        self._check_branch_owner(policy_version)
-        validate_branch_turn(after_turn, self.max_turns, self.num_samples)
-        if len({prompt.prompt_id for prompt in prompt_records}) != len(prompt_records):
-            raise ValueError("Branch training requires unique prompt IDs")
         parents: list[AgentSession] = []
         branches: list[AgentSession] = []
+        local_error = None
         try:
-            try:
-                self._populate_sessions(parents, prompt_records, policy_version, one_parent=True)
-                prefix_seconds = await self._run_session_turns(parents, stop_after=after_turn)
-                self._check_branch_policy(policy_version)
-                await fork_parents(
-                    parents, ENVIRONMENTS.get(self.environment_name), self.environment_name,
-                    self.num_samples, branches, turn=after_turn, policy_version=policy_version,
-                )
-            finally:
-                await self._gather_session_operations("parent cleanup", *(parent.close() for parent in parents))
-        except BaseException:
-            await self._gather_session_operations("branch cleanup", *(session.close() for session in branches))
-            raise
+            self._check_branch_settings(policy_version)
+            validate_branch_turn(after_turn, self.max_turns, self.num_samples)
+            if len({prompt.prompt_id for prompt in prompt_records}) != len(prompt_records):
+                raise ValueError("Branch training requires unique prompt IDs")
+            self._populate_sessions(parents, prompt_records, policy_version, one_parent=True)
+        except Exception as error:  # pylint: disable=W0718
+            local_error = error
+        await self._synchronize_setup(parents, local_error)
+        try:
+            prefix_seconds = await self._fork_batch(parents, branches, after_turn, policy_version)
+        except (Exception, asyncio.CancelledError) as error:  # pylint: disable=W0718
+            local_error = error
+        await self._synchronize_setup(branches, local_error)
         rows, seconds = await self._run_sessions(branches)
-        self._check_branch_policy(policy_version)
-        return self._build_batch(rows, prefix_seconds + seconds)
+        try:
+            self._check_branch_policy(policy_version)
+            check_branch_rows(rows, prompt_records, self.num_samples, policy_version)
+        except Exception as error:  # pylint: disable=W0718
+            local_error = error
+        self._synchronize_error(local_error, "branch group validation")
+        return self._build_synchronized_batch(rows, prefix_seconds + seconds)
+
+    async def _fork_batch(
+        self, parents: Sequence[AgentSession], branches: list[AgentSession], turn: int, version: int,
+    ) -> float:
+        """Perform owner-only restoration and close every parent before suffix generation."""
+        try:
+            schedule = (self.environment_name, version, turn, self.max_turns, self.num_samples,
+                        self.max_episode_tokens, self.max_observation_tokens, self.settings)
+            check_branch_layout(parents, self._owns_environments, schedule)
+            seconds = await self._run_session_turns(parents, stop_after=turn)
+            self._check_branch_policy(version)
+            builder = ENVIRONMENTS.get(self.environment_name) if self._owns_environments else None
+            await fork_parents(parents, builder, self.environment_name, self.num_samples, branches,
+                               turn=turn, policy_version=version)
+            return seconds
+        finally:
+            await self._gather_session_operations("parent cleanup", *(parent.close() for parent in parents))
 
     async def rollout_branches_async(
         self, snapshot: SessionSnapshot, *, snapshot_id: str, policy_version: int,
@@ -725,14 +758,16 @@ class AgentRunner:
         Returns:
             One batch containing all num_samples suffixes, including unsuccessful ones.
         """
-        self._check_branch_owner(policy_version)
+        if not self._owns_environments or (dist.is_initialized() and dist.get_world_size() > 1):
+            raise RuntimeError("Branch rollout requires a single-process environment owner")
+        self._check_branch_settings(policy_version)
         if (snapshot.context.max_turns != self.max_turns or snapshot.max_episode_tokens != self.max_episode_tokens
                 or snapshot.max_observation_tokens != self.max_observation_tokens
                 or snapshot.context.interaction_mode != self.interaction_mode):
             raise ValueError("Branch interaction mode and budgets must match the snapshot")
         if snapshot.context.settings.get("defer_reward_model"):
             raise ValueError("Branch rollout requires incremental environment rewards")
-        group_id = branch_group_id(self.environment_name, snapshot, snapshot_id)
+        group_id = branch_group_id(self.environment_name, snapshot.context, snapshot_id)
         sessions: list[AgentSession] = []
         try:
             await restore_branches(

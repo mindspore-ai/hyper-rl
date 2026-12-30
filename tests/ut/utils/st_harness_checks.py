@@ -26,7 +26,7 @@ import pytest
 import torch
 
 from tests.st import st_evidence, st_runtime as runtime
-from tests.st.st_cases import CASES, GRPO_MOE, Case, prepare_config, prepare_moe_config
+from tests.st.st_cases import BRANCH_CASES, CASES, GRPO_MOE, Case, prepare_config, prepare_moe_config
 from tests.st.st_evidence import metrics, validate_phase, validate_sessions
 from tests.st.st_runtime import ROOT, command
 from hyper_rl.algorithm import build_algorithm
@@ -92,6 +92,27 @@ def test_all_st_recipes_pass_production_validation(
     for mode in ("native", "unified"):
         config = prepare_moe_config(mode, 8100, tmp_path, tmp_path, tmp_path)
         validate_config(resolve_vllm_automatic_limits(config), build_algorithm(config["algorithm"]))
+    (tmp_path / "config.json").write_text(json.dumps({
+        "model_type": "qwen3", "architectures": ["Qwen3ForCausalLM"], "hidden_size": 2560,
+        "num_attention_heads": 32, "num_key_value_heads": 8, "num_hidden_layers": 36, "head_dim": 128,
+    }))
+    for case in BRANCH_CASES:
+        config = prepare_config(case, 1, (8100, 8200), list(range(8)), tmp_path, tmp_path, tmp_path)
+        assert case.world == 8 and config["agentic"]["branch_after_turn"] == 1
+        validate_config(resolve_vllm_automatic_limits(config), build_algorithm(config["algorithm"]))
+
+
+@pytest.mark.parametrize("case", BRANCH_CASES, ids=lambda case: case.name)
+def test_branch_evidence_counts_logical_suffixes(case: Case) -> None:
+    """Guard against duplicate replicas, unmasked prefixes and ineffective training."""
+    row = {"rollout/sequence_count": 8 * case.dp_shard, "reward/zero_std_groups": 0, "reward/min": 0,
+           "reward/max": 0.75, "train/gradient_norm": 1, "train/valid_tokens": 64, "rollout/generated_tokens": 64}
+    st_evidence._validate_branch_step(row, case)
+    invalid = (("rollout/sequence_count", 32), ("reward/max", 10), ("reward/zero_std_groups", 2 * case.dp_shard),
+               ("train/gradient_norm", 0), ("train/valid_tokens", 128))
+    for key, value in invalid:
+        with pytest.raises(AssertionError):
+            st_evidence._validate_branch_step({**row, key: value}, case)
 
 
 @pytest.mark.parametrize("mode", ["native", "unified"])

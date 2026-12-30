@@ -18,7 +18,7 @@ Paths are relative to ``; `tests/ut/` is relative to the repository root.
 | Agent and actual trajectories | `agentic`, examples | `hyper_rl/agentic/`, `hyper_rl/data/` | `tests/ut/agentic/`, `data/` |
 | Session snapshots | `AgentSession.snapshot()`, `AgentSession.from_snapshot()` | `hyper_rl/agentic/core/session.py` | `tests/ut/agentic/test_session_snapshot.py` |
 | White-box branch rollout | `AgentRunner.rollout_branches_async()` | `hyper_rl/agentic/core/trajectory_runner.py`, `hyper_rl/agentic/core/branches.py` | `tests/ut/agentic/test_branches.py` |
-| [Synchronous GRPO branching](agentic_rl.md#branching-in-synchronous-grpo-training) | `agentic.branch_after_turn`, `rollout.num_return_sequences` | `hyper_rl/trainer/build.py`, `hyper_rl/rollout/manager.py` | `tests/ut/trainer/test_sync_branches.py`, `tests/ut/agentic/test_branches.py` |
+| [Synchronous GRPO branching](agentic_rl.md#branching-in-synchronous-grpo-training) | `agentic.branch_after_turn`, `rollout.num_return_sequences` | `hyper_rl/trainer/build.py`, `hyper_rl/rollout/manager.py`, `hyper_rl/agentic/core/branches.py` | `tests/ut/trainer/test_sync_branches.py`, `tests/ut/agentic/test_branches.py`, `tests/st/test_distributed_branches.py` |
 | Native-vLLM | `model_implementation: native` | `hyper_rl/rollout/vllm.py`, `vllm_plugin.py` | Rollout runtime, plugin, and sampler tests |
 | full_gather IPC/HCCL | weight_sync, deployment | `hyper_rl/weight_sync/` | Transaction, transport, worker, and MoE mapping tests |
 | RM | `reward_model` | `hyper_rl/reward_model/runtime.py` | `tests/ut/reward_model/` |

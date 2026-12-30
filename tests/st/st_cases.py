@@ -59,11 +59,12 @@ class Case:
     resume: bool = False
     algorithm: str = "grpo"
     dp_shard: int = 2
+    cp: int = 1
 
     @property
     def world(self) -> int:
         """Number of colocated trainer ranks."""
-        return self.dp_shard * self.tp
+        return self.dp_shard * self.tp * self.cp
 
     @property
     def cards(self) -> int:
@@ -72,7 +73,39 @@ class Case:
 
 
 GRPO_MOE = Case("grpo-moe-8npu", tp=2, family="qwen3_moe", dp_shard=4)
+BRANCH_CASES = (
+    Case("grpo-branch-dp8", dp_shard=8),
+    Case("grpo-branch-dp2-tp2-cp2", dp_shard=2, tp=2, cp=2),
+)
 CASES = (GRPO_MOE,)
+
+
+def _branch_config(case: Case, port: int, model: Path, data: Path, results: Path) -> dict:
+    """Run two Qwen3 updates with a reversible token score and four siblings per prompt."""
+    recipe = ("consistency/configs/qwen3_4b_rl.yaml" if case.cp > 1
+              else "gsm8k/configs/qwen3_4b_gsm8k_native_50step.yaml")
+    config = yaml.safe_load((EXAMPLES / recipe).read_text())
+    config["model"].update(weights_path=str(model), tokenizer_path=str(model))
+    config["data"].update(train_path=str(data / "train.parquet"), test_path=str(data / "test.parquet"),
+                          max_train_samples=32, max_prompt_length=192, shuffle=False)
+    config["agentic"].update(module_path="tests.st._branch_environment", environment="branch_token_probe",
+                             interaction_mode="multi_turn", max_turns=2, branch_after_turn=1,
+                             max_observation_tokens=64, max_episode_tokens=512)
+    config["rollout"].update(num_return_sequences=4, max_new_tokens=32, collect_log_probs=True)
+    vllm = config["rollout"]["vllm"]
+    vllm.update(port=port, data_parallel_size=4, tensor_parallel_size=2, max_num_seqs=8,
+                max_model_len=512, max_num_batched_tokens=512, kv_cache_memory_bytes=2147483648,
+                enforce_eager=True)
+    vllm.pop("compilation_config", None)
+    train = config["train"]
+    train.update(max_steps=2, prompt_batch_size=2, micro_batch_size=1, response_mini_batch_size=8)
+    train["accelerator"].update(dp_shard=case.dp_shard, tp=case.tp, cp=case.cp)
+    train["learning_gate"].update(enabled=True, require_mixed_rewards=True)
+    train["checkpoint"].update(save_steps=0, save_final=False, output_dir=str(results / "checkpoints"))
+    config["evaluation"]["enabled"] = False
+    config["logging"].update(experiment_name=case.name, log_samples=0)
+    config["logging"]["wandb"]["directory"] = str(results / "wandb")
+    return config
 
 
 def prepare_moe_config(mode: str, port: int, model: Path, data: Path, results: Path) -> dict:
@@ -180,6 +213,8 @@ def prepare_config(case: Case, phase: int, ports: tuple[int, int], devices: list
                    model: Path = Path("/model"), data: Path = Path("/data"),
                    results: Path = Path("/results")) -> dict:
     """Derive a bounded ST workload from a shipped example recipe."""
+    if case in BRANCH_CASES:
+        return _branch_config(case, ports[0], model, data, results)
     if case == GRPO_MOE:
         return prepare_moe_config("native", ports[0], model, data, results)
     config = yaml.safe_load(_select_base_recipe(case).read_text())

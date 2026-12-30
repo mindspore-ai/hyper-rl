@@ -74,14 +74,12 @@ def test_reject_async(recipe: dict, validate) -> None:
 
 
 @pytest.mark.parametrize("case,reason", [
-    ("distributed", "single-process"), ("reward_model", "incremental"), ("codex", "internal GRPO"),
+    ("reward_model", "incremental"), ("codex", "internal GRPO"),
     ("one_candidate", "at least two"), ("ppo", "internal GRPO"),
 ])
 def test_reject_unsupported_training(recipe: dict, case: str, reason: str) -> None:
     """Fail before model construction for unsupported runners, sizes and objectives."""
-    if case == "distributed":
-        recipe["train"]["accelerator"]["dp_shard"] = 2
-    elif case == "reward_model":
+    if case == "reward_model":
         recipe["reward_model"] = {}
     elif case == "codex":
         recipe["agentic"]["runner"] = case
@@ -90,6 +88,20 @@ def test_reject_unsupported_training(recipe: dict, case: str, reason: str) -> No
     else:
         recipe["algorithm"]["name"] = case
     with pytest.raises(ValueError, match=reason):
+        validate_config(recipe, build_algorithm(recipe["algorithm"]))
+
+
+@pytest.mark.parametrize("tp", [1, 2])
+def test_eight_card_branch_admission(recipe: dict, monkeypatch: pytest.MonkeyPatch, tp: int) -> None:
+    """A logical request may have multiple trainer peers independent of inference TP."""
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", ",".join(map(str, range(8))))
+    recipe["train"]["accelerator"].update(dp_shard=8 // tp, tp=tp)
+    vllm = recipe["rollout"]["vllm"]
+    vllm.pop("visible_devices")
+    vllm.update(deployment="colocated", tensor_parallel_size=2, data_parallel_size=4)
+    validate_config(recipe, build_algorithm(recipe["algorithm"]))
+    recipe["train"]["accelerator"].update(cp=2, dp_shard=4 // tp)
+    with pytest.raises(ValueError, match="invalid topology"):
         validate_config(recipe, build_algorithm(recipe["algorithm"]))
 
 

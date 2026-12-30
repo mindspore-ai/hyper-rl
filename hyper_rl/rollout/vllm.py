@@ -1528,7 +1528,8 @@ class VLLMGenerationEngine:
 
     def _generate_tp_owned(self, request: GenerationRequest) -> GenerationResult:
         """Generate once per logical DP coordinate and replicate within TP."""
-        self._validate_tp_request(request)
+        # A mismatch in one TP/CP mesh must stop the other meshes before the world-wide version check.
+        synchronized_call("TP request validation", lambda: self._validate_tp_request(request))
         client = self._ensure_client()
         worker_version = self._weight_sync.generation_version(client)
         result = None
