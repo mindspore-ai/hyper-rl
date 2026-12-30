@@ -19,15 +19,24 @@ set -euo pipefail
 mode=${1:-}
 registry=swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/hyper-rl
 mounts=()
+devices=(--privileged)
 case "$mode" in
     native) image="$registry:v0.23.0.post1-code-agent-arm64" ;;
+    whitebox|branch)
+        image="$registry@sha256:467ada27f4a01d7a22e6a9d664defee641ed3ddfef538d2e8a77209fc436a00a"
+        devices=(--device=/dev/davinci{0..7} --device=/dev/davinci_manager --device=/dev/devmm_svm
+                 --device=/dev/hisi_hdc --cap-add=IPC_LOCK --ulimit memlock=-1:-1)
+        if [[ "$mode" == branch ]]; then
+            mounts+=(-e HCCL_DETERMINISTIC=true)
+        fi
+        ;;
     unified)
         image="$registry:consistency-v0.30.0-cann9.2.1-arm64"
         wheel=$(realpath -- "${V4_WHEEL:?Set V4_WHEEL to the patched V4 attention wheel}")
         [[ -f "$wheel" ]]
         mounts+=(-v "$wheel:/wheels/$(basename -- "$wheel"):ro" -e HCCL_DETERMINISTIC=true)
         ;;
-    *) echo "Usage: $0 {native|unified} [--section.field=value ...]" >&2; exit 2 ;;
+    *) echo "Usage: $0 {native|unified|whitebox|branch} [--section.field=value ...]" >&2; exit 2 ;;
 esac
 shift
 scripts=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -44,7 +53,7 @@ fi
 result=$(realpath -m -- "${GSM8K_RESULTS:?Set GSM8K_RESULTS to a new run directory}")
 mkdir -p -- "$(dirname -- "$result")"
 mkdir -- "$result"
-docker run --rm --privileged --network host --shm-size 64g \
+docker run --rm "${devices[@]}" --network host --shm-size 64g \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro -v /usr/local/dcmi:/usr/local/dcmi:ro \
     -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
     -v "$repo:/repo:ro" -v "$model:/models/Qwen3-4B:ro" -v "$data:/data:ro" -v "$result:/results" \
@@ -65,7 +74,7 @@ docker run --rm --privileged --network host --shm-size 64g \
             sha256sum /wheels/*.whl
             python -m pip install --no-index --no-deps --target /opt/hp-v4 /wheels/*.whl
             export PYTHONPATH=/opt/hp-v4:$PYTHONPATH
-        else
+        elif [[ "$MODE" == native ]]; then
             source /usr/local/Ascend/ascend-toolkit/set_env.sh
             python docker/patches/patch_sampler.py --record /tmp/sampler.json
             fix=/repo/docker/patches/vllm-dp-coordinator-timeout.patch
@@ -75,7 +84,9 @@ docker run --rm --privileged --network host --shm-size 64g \
                 patch --force --dry-run -R -p1 -d /vllm-workspace/vllm < "$fix"
             fi
         fi
-        python -m pip install --no-deps peft==0.21.2 accelerate==1.12.0
+        if [[ "$MODE" == native || "$MODE" == unified ]]; then
+            python -m pip install --no-deps peft==0.21.2 accelerate==1.12.0
+        fi
         bash docker/install_runtime.sh
         python -m torch.distributed.run --nnodes=1 --nproc_per_node=8 \
             --master_addr=127.0.0.1 --master_port=64599 scripts/train_rl.py "examples/gsm8k/configs/qwen3_4b_gsm8k_${MODE}_50step.yaml" "$@"

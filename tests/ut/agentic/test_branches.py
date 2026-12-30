@@ -21,7 +21,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 import torch
 
-from examples.gsm8k.agent import build_gsm8k_environment
+from examples.gsm8k.agent import build_gsm8k_environment, compute_gsm8k_reward
 from hyper_rl.agentic import AgentRunner, AgentSession, Observation
 from hyper_rl.agentic.core.branches import check_branch_rows
 from hyper_rl.agentic.envs.environment import ENVIRONMENTS
@@ -30,6 +30,7 @@ from hyper_rl.data.contracts import Message, PromptRecord
 from hyper_rl.data.experience import ExperiencePreparer
 from hyper_rl.rollout.base import GenerationResult, GenerationSettings
 from hyper_rl.rollout.manager import RolloutManager
+from hyper_rl.utils.monitoring.metrics import _branch_counts
 from tests.ut.agentic.test_session_snapshot import Counter, _action, _session
 
 
@@ -230,6 +231,78 @@ def test_gsm8k_calculator_keeps_incorrect_candidate():
         assert batch.action_mask.sum().item() == 2
 
     asyncio.run(run())
+
+
+class _MathEngine(ScriptedEngine):
+    """Exercise the real JSON parser, calculator and exact-match scorer with scripted token IDs."""
+
+    def __call__(self, **_kwargs) -> dict[str, torch.Tensor]:
+        """Use one token for each observation."""
+        return {"input_ids": torch.tensor([[42]])}
+
+    @staticmethod
+    def decode(tokens: list[int], **_kwargs) -> str:
+        """Token 4 calls the calculator, and 5 is an invalid action."""
+        if tokens[0] == 4:
+            return '{"tool_calls":[{"name":"calculator","arguments":{"expression":"1+1"}}]}'
+        if tokens[0] == 5:
+            return "malformed"
+        return '{"calculation":"1+1","final_answer":"#### %s"}' % tokens[0]
+
+
+def _math_manager(engine, *, branch=True, environment="gsm8k_draft"):
+    return RolloutManager(
+        engine=engine, tokenizer=engine, environment_name=environment, num_return_sequences=8 if branch else 1,
+        max_turns=2, max_observation_tokens=32, max_new_tokens=1, temperature=1., top_k=0, top_p=1.,
+        pad_token_id=0, eos_token_id=99, seed=42, collect_old_log_probs=True,
+        max_episode_tokens=128, branch_after_turn=1 if branch else None,
+    )
+
+
+@pytest.mark.parametrize("parent", [2, 3, 4, 5])
+def test_gsm8k_forks_drafts_tools_and_invalid_actions(parent: int) -> None:
+    """Only final suffix answers are graded, including after an invalid parent action."""
+    engine = _MathEngine([(parent,), (2, 3, 2, 3, 2, 3, 4, 5)])
+    prompt = PromptRecord("q", (Message("user", "1+1?"),), "2")
+    with patch("examples.gsm8k.agent.compute_gsm8k_reward", wraps=compute_gsm8k_reward) as score:
+        batch = _math_manager(engine).generate([prompt], policy_version=7)
+    assert score.call_count == 6
+    assert batch.rewards.tolist() == pytest.approx([1, 0, 1, 0, 1, 0, 0, -0.05])
+    assert batch.action_mask.sum(1).tolist() == [1] * 8 and not batch.action_mask[:, :3].any()
+    rows = batch.trajectories
+    assert len({row.group_id for row in rows}) == 1
+    assert [row.reward_components["success"] for row in rows] == [1, 0, 1, 0, 1, 0, 0, 0]
+    assert _branch_counts(list(rows)) == {
+        "parent_count": 1, "prefix_action_tokens": 1, "prefix_tool_turns": int(parent == 4),
+        "prefix_tool_calls": int(parent == 4), "prefix_interaction_errors": int(parent == 5),
+        "suffix_tool_calls": 1, "mixed_success_groups": 1,
+    }
+    if parent in (2, 3):
+        assert all(row.turns[2].metadata["draft"] for row in rows)
+        assert all("calculation" in row.turns[2].content and "2" not in row.turns[2].content for row in rows)
+
+
+def test_draft_feedback_is_blind_and_parser_variation_is_not_success() -> None:
+    """Changing only the label must leave sibling inputs and the review text identical."""
+    prompts = [PromptRecord("q", (Message("user", "1+1?"),), answer) for answer in ("2", "99")]
+    engines = [_MathEngine([(2,), (2, 3, 2, 3, 2, 3, 2, 5)]) for _ in prompts]
+    batches = [_math_manager(engine).generate([prompt], policy_version=7) for engine, prompt in zip(engines, prompts)]
+    torch.testing.assert_close(engines[0].requests[1].input_ids, engines[1].requests[1].input_ids)
+    assert len({row.turns[2].content for batch in batches for row in batch.trajectories}) == 1
+    assert [_branch_counts(list(b.trajectories))["mixed_success_groups"] for b in batches] == [1, 0]
+    assert batches[1].rewards.tolist() == pytest.approx([0] * 7 + [-0.05])
+
+
+def test_gsm8k_draft_evaluation_keeps_the_original_terminal_rule() -> None:
+    """Evaluation can finish immediately and the original training environment still rejects early answers."""
+    prompt = PromptRecord("q", (Message("user", "1+1?"),), "2")
+    engine = _MathEngine([(2,), (3,)])
+    batch = _math_manager(engine, branch=False).generate([prompt], policy_version=7)
+    row, = batch.trajectories
+    assert row.done and row.reward == 1 and row.metadata["num_actions"] == 1
+    assert not _branch_counts([row])
+    with pytest.raises(RuntimeError, match="cannot branch"):
+        _math_manager(_MathEngine([(2,)]), environment="gsm8k_tools").generate([prompt], policy_version=7)
 
 
 def test_equal_rewards_and_remaining_turn_limit():

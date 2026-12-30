@@ -184,6 +184,61 @@ GSM8K_RESULTS="$runs/unified" "$example/scripts/run_qwen3_4b_8npu.sh" unified
 
 For offline installation, set `EXTRA_WHEELS` to a directory containing the wheels for `peft==0.21.2` and `accelerate==1.12.0`. Logs go to `$GSM8K_RESULTS/train.log`. The resolved configuration is in `checkpoints/effective_config.json`. Append `--train.max_steps=3` for a short smoke run.
 
+### Two-turn white-box training on eight A2 devices
+
+Use the same model and data paths with the [white-box recipe](configs/qwen3_4b_gsm8k_whitebox_50step.yaml).
+The launcher pins the A2 runtime with vLLM-Ascend 0.30.0. Reserve space for one final checkpoint.
+
+```bash
+GSM8K_RESULTS="$runs/whitebox" "$example/scripts/run_qwen3_4b_8npu.sh" whitebox
+```
+
+Each candidate gets up to two JSON actions of at most 512 tokens each, with one 2,048-token budget
+for the question, actions and calculator feedback together. Both `data.chat_template_kwargs` and
+`agentic.chat_template_kwargs` set `enable_thinking` to false so the dataset and internal agent use the
+same template settings on every turn. The original tokenizer stays unchanged.
+
+Compare greedy `validation/accuracy` on the same 500 examples before training and after the last update.
+A correct final answer counts once even after a parser error. Training reward still includes the penalty.
+`rollout/interaction_error_ratio` measures parser errors per recorded turn. Each step requires a finite positive
+gradient norm, the expected policy version and at least one group with different rewards
+(`train.learning_gate.require_mixed_group`). These checks detect missing training signals.
+Use held-out accuracy to assess learning.
+
+### Eight-device GSM8K branching with training TP and CP
+
+Run the [branch recipe](configs/qwen3_4b_gsm8k_branch_50step.yaml) with the same Qwen3-4B weights and
+6,400/500 split as the white-box experiment. The A2 runtime needs the pinned HyperParallel wheel and
+patched V4 attention. Use a fresh results directory with room for the distributed optimizer state and HF export.
+
+```bash
+GSM8K_RESULTS="$runs/branch" "$example/scripts/run_qwen3_4b_8npu.sh" branch
+```
+
+Each of the two data-parallel ranks owns 64 questions. Each training TP2 × CP2 group shares one
+parent per question, then samples eight continuations after turn one. This gives 128 groups and
+1,024 suffixes per update for 50 updates. Inference uses vLLM DP4 × TP2. Training uses unified
+V4, sequence parallelism and fixed micro-batches because CP does not support dynamic batching
+or activation checkpointing in this recipe.
+
+During training, `gsm8k_draft` treats a first-turn direct answer as a draft. The model receives the same
+review instruction for correct and incorrect drafts. It asks for a numeric expression in `calculation`
+and a number prefixed by `####` and a space in `final_answer`. The scorer only reads `final_answer`.
+Calculator calls and malformed JSON produce ordinary tool or parser feedback.
+The suffix earns 1 for an exact answer, 0 for an incorrect answer or an unfinished tool call, and
+−0.05 for a parser error. Shared tokens remain in context with zero direct loss.
+An exhausted parent still rejects the update on every rank.
+
+Check `branch/parent_count` against `reward/group_count`. The `branch/prefix_action_tokens`,
+`branch/prefix_tool_calls` and `branch/prefix_interaction_errors` counters count the shared actions once.
+`rollout/generated_tokens` and `rollout/interaction_error_ratio` cover the suffix.
+`branch/mixed_success_groups` counts groups with both correct and unsuccessful suffixes.
+Variation from parser penalties alone does not increase this count.
+For evaluation the ordinary calculator environment starts from the original question, accepts an
+immediate final answer and uses greedy decoding on all 500 questions. Compare held-out accuracy
+before and after training. The DP8 native white-box run also differs in parallel layout and execution
+backend, so the comparison cannot isolate the effect of branching.
+
 ### Launch on sixteen devices
 
 Run sequentially from the repository root inside a container with Hyper-RL, vLLM-Ascend 0.30 and the required operators installed. The full Qwen3-30B-A3B model uses FSDP8/TP2/EP8 for training and DP8/TP2/EP16 for rollout. Both recipes use full decode graphs and up to 128 sequences per engine. The launcher creates a separate run directory under `GSM8K_RESULTS` for each invocation.

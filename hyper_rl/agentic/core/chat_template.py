@@ -20,6 +20,7 @@ from typing import Any, Mapping, Optional, Sequence
 import torch
 
 from hyper_rl.agentic.core.types import Action, Observation
+from hyper_rl.data.prompts import validate_chat_template_kwargs
 
 CHAT_TEMPLATE_MESSAGES = "chat_template_messages"
 
@@ -36,7 +37,10 @@ class TokenizerChatTemplateEncoder:
 
     _ACTION_PLACEHOLDERS = ("a", "0", "Z")
 
-    def __init__(self, tokenizer: Any, device: Optional[Any] = None) -> None:
+    def __init__(
+        self, tokenizer: Any, device: Optional[Any] = None, *,
+        chat_template_kwargs: Optional[Mapping[str, Any]] = None,
+    ) -> None:
         """Initialize one stateful encoder for exactly one agent episode."""
         if not callable(getattr(tokenizer, "apply_chat_template", None)):
             raise ValueError(
@@ -44,13 +48,16 @@ class TokenizerChatTemplateEncoder:
             )
         self.tokenizer = tokenizer
         self.device = device
+        self._template_kwargs = deepcopy(validate_chat_template_kwargs(chat_template_kwargs, section="agentic"))
         self._messages: list[dict[str, Any]] = []
         self._started = False
         self._awaiting_observation = False
 
     def clone_for_snapshot(self) -> "TokenizerChatTemplateEncoder":
         """Isolate template history while sharing the read-only tokenizer."""
-        encoder = TokenizerChatTemplateEncoder(self.tokenizer, self.device)
+        encoder = TokenizerChatTemplateEncoder(
+            self.tokenizer, self.device, chat_template_kwargs=self._template_kwargs,
+        )
         encoder._messages = deepcopy(self._messages)
         encoder._started = self._started
         encoder._awaiting_observation = self._awaiting_observation
@@ -85,6 +92,7 @@ class TokenizerChatTemplateEncoder:
             tokenize=True,
             add_generation_prompt=True,
             return_dict=True,
+            **self._template_kwargs,
         )
         input_ids = encoded.get("input_ids") if isinstance(encoded, Mapping) else encoded
         if input_ids is None:

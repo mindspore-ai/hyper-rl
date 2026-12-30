@@ -230,6 +230,51 @@ GSM8K_RESULTS="$runs/unified" "$example/scripts/run_qwen3_4b_8npu.sh" unified
 
 离线运行时可设置 `EXTRA_WHEELS`，指向包含 `peft==0.21.2` 和 `accelerate==1.12.0` 两个 wheel 的目录。日志写入 `$GSM8K_RESULTS/train.log`，实际解析配置位于 `checkpoints/effective_config.json`。冒烟检查可在命令末尾加 `--train.max_steps=3`。
 
+### 八卡 A2 双轮白盒训练
+
+复用上面的模型和数据路径，运行[白盒配方](configs/qwen3_4b_gsm8k_whitebox_50step.yaml)。
+启动器固定使用 vLLM-Ascend 0.30.0 的 A2 镜像，需为最后一次保存预留一个检查点的空间。
+
+```bash
+GSM8K_RESULTS="$runs/whitebox" "$example/scripts/run_qwen3_4b_8npu.sh" whitebox
+```
+
+每个候选最多生成两次 JSON 动作，每次最多 512 个 token。问题、动作和计算器反馈共用 2048 个 token。
+`data.chat_template_kwargs` 和 `agentic.chat_template_kwargs` 均设置 `enable_thinking` 为假，
+保证数据预处理与内部智能体各轮使用相同的模板参数，无需修改原 tokenizer。
+
+训练前和最后一次更新后，在相同的 500 道题上用贪心解码比较 `validation/accuracy`。
+格式出错后修正并答对仍计一道正确，训练奖励保留格式罚分。
+`rollout/interaction_error_ratio` 统计有解析错误的回合占比。每步检查梯度范数有限且为正、策略版本匹配，
+并通过 `train.learning_gate.require_mixed_group` 要求至少一组候选的奖励有差异。
+这些检查用于发现训练信号缺失，实际学习效果要看独立评测集的准确率。
+
+### 八卡 TP 与 CP 混合并行分叉训练
+
+[分叉配方](configs/qwen3_4b_gsm8k_branch_50step.yaml)沿用白盒实验的 Qwen3-4B 初始权重、6400 道训练题和
+500 道评测题。A2 环境需要固定版本的 HyperParallel wheel 和带补丁的 V4 注意力算子。
+使用新目录，预留分布式优化器状态及 Hugging Face 权重的存储空间。
+
+```bash
+GSM8K_RESULTS="$runs/branch" "$example/scripts/run_qwen3_4b_8npu.sh" branch
+```
+
+两个数据并行副本各处理 64 道题。训练端每个 TP2 × CP2 组为每道题共享一个父候选，
+第一轮结束后独立采样 8 个后缀。每步共 128 组、1024 个后缀，训练 50 步。推理端使用 vLLM DP4 × TP2。
+训练端使用 unified V4、序列并行和固定微批。此配方的 CP 不支持动态组批或激活重计算。
+
+训练时，`gsm8k_draft` 将首轮直接答案当作草稿。无论草稿对错，复核提示完全相同，
+要求在 `calculation` 中写数值算式、在 `final_answer` 中依次写 `####`、一个空格和数值。评分器只读取第二轮的 `final_answer`。
+计算器调用和 JSON 格式错误仍返回实际工具或解析反馈。后缀精确答对得 1 分，答错或最后一轮仍在调用工具得 0 分，
+格式错误得 −0.05 分。共享前缀保留在上下文中，损失掩码为零。父候选耗尽上下文时，全体进程拒绝本次更新。
+
+用 `branch/parent_count` 核对 `reward/group_count`。共享前缀的生成量、工具调用和解析错误分别记录在
+`branch/prefix_action_tokens`、`branch/prefix_tool_calls`、`branch/prefix_interaction_errors`，每个父候选只统计一次。
+`rollout/generated_tokens` 和 `rollout/interaction_error_ratio` 仅统计后缀。
+`branch/mixed_success_groups` 统计同时包含答对和未答对候选的组数。仅由格式罚分造成的奖励差异不计入此项。
+评测复用原始计算器环境，从原题开始，允许首轮直接作答。用训练前后相同 500 道题的贪心解码准确率评估效果。
+与原生 DP8 白盒基线相比，并行布局和执行后端也有变化，不能将准确率差异单独归因于分叉。
+
 ### 启动十六卡实验
 
 在已安装 Hyper-RL、vLLM-Ascend 0.30 及所需算子的容器内，从仓库根目录依次运行。完整 Qwen3-30B-A3B 使用训练 FSDP8/TP2/EP8，rollout DP8/TP2/EP16。两份配方均启用 decode 全图，每个 engine 最大并发 128。启动器在 `GSM8K_RESULTS` 下为每次运行创建单独目录。

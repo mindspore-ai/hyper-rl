@@ -14,6 +14,7 @@
 # ============================================================================
 """Config-switchable single-turn and tool-assisted GSM8K agent example."""
 
+from dataclasses import replace
 import json
 from typing import TYPE_CHECKING, Any, Awaitable, Optional, Union
 
@@ -219,6 +220,15 @@ class GSM8KMultiTurnEnvironment(_GSM8KRewardScorer, ToolEnvironment):
 
     snapshot_version = "gsm8k-calculator-v1"
 
+    async def step(self, action: Action, context: TurnContext) -> Transition:
+        """Report exact matches separately from cumulative parser penalties."""
+        result = await super().step(action, context)
+        if self.episode.settings.get("defer_reward_model", False):
+            return result
+        components = dict(result.info.get("reward_components", {"environment": result.reward}))
+        components["success"] = components.get("task", 0.0)
+        return replace(result, info={**result.info, "reward_components": components})
+
     async def snapshot(self) -> bytes:
         """The default calculator has no persistent state between completed calls."""
         return b""
@@ -245,10 +255,24 @@ class GSM8KMultiTurnEnvironment(_GSM8KRewardScorer, ToolEnvironment):
         )
 
 
-def build_gsm8k_environment(context: EpisodeContext) -> Any:
-    """Build single or multi-turn GSM8K behavior from one generic mode field."""
-    if context.interaction_mode is InteractionMode.SINGLE_TURN:
-        return GSM8KSingleTurnEnvironment(context)
+class GSM8KDraftEnvironment(GSM8KMultiTurnEnvironment):
+    """Treat the parent's first direct answer as an ungraded draft for all siblings."""
+
+    def _final_answer_transition(self, answer: str, action: Action) -> Transition:
+        if self.episode.branch_group_id is not None:
+            return super()._final_answer_transition(answer, action)
+        feedback = self.episode.encode_observation(
+            "Check the original math problem from scratch. The draft may be wrong. Return one JSON object "
+            "with two string fields: calculation (a numeric expression) and final_answer (four hash marks, "
+            "a space, then your numeric result). Use real numbers, no placeholders or tool calls.",
+            metadata={"draft": True},
+        )
+        return Transition(feedback, reward=0.0, done=False, info={"draft": True})
+
+
+def _calculator_environment(
+    context: EpisodeContext, environment_type: type[GSM8KMultiTurnEnvironment],
+) -> GSM8KMultiTurnEnvironment:
     protocol_name = str(context.settings.get("protocol", "json_function_call"))
     protocol = INTERACTION_PROTOCOLS.build(protocol_name)
     timeout_value = context.settings.get("tool_timeout_seconds", 5.0)
@@ -259,7 +283,7 @@ def build_gsm8k_environment(context: EpisodeContext) -> Any:
             return 0.0
         return GSM8KMultiTurnEnvironment.score_reward(prompt, answer=answer)
 
-    return GSM8KMultiTurnEnvironment(
+    return environment_type(
         context=context,
         protocol=protocol,
         executor=ToolExecutor(
@@ -275,4 +299,18 @@ def build_gsm8k_environment(context: EpisodeContext) -> Any:
     )
 
 
-ENVIRONMENTS.register("gsm8k_tools")(build_gsm8k_environment)
+@ENVIRONMENTS.register("gsm8k_tools")
+def build_gsm8k_environment(context: EpisodeContext) -> Any:
+    """Build single or multi-turn GSM8K behavior from one generic mode field."""
+    if context.interaction_mode is InteractionMode.SINGLE_TURN:
+        return GSM8KSingleTurnEnvironment(context)
+    return _calculator_environment(context, GSM8KMultiTurnEnvironment)
+
+
+@ENVIRONMENTS.register("gsm8k_draft")
+def build_gsm8k_draft_environment(context: EpisodeContext) -> GSM8KMultiTurnEnvironment:
+    """Run ordinary two-turn evaluation or fork once after an ungraded first turn."""
+    turn = context.settings.get("branch_after_turn")
+    if context.max_turns != 2 or turn not in (None, 1) or context.settings.get("defer_reward_model"):
+        raise ValueError("gsm8k_draft requires two turns, rule rewards and an optional fork after turn one")
+    return _calculator_environment(context, GSM8KMultiTurnEnvironment if turn is None else GSM8KDraftEnvironment)

@@ -139,7 +139,9 @@ class AgentRunner:
             return self._encode_observation
         input_ids = prompt.metadata.get("input_ids")
         device = None if input_ids is None else input_ids.device
-        return TokenizerChatTemplateEncoder(self.tokenizer, device=device)
+        return TokenizerChatTemplateEncoder(
+            self.tokenizer, device=device, chat_template_kwargs=environment_settings.get("chat_template_kwargs"),
+        )
 
     def _left_pad_sessions(
         self,
@@ -591,7 +593,7 @@ class AgentRunner:
         sessions: list[AgentSession],
         prompt_records: Sequence[PromptRecord],
         policy_version: int,
-        *, one_parent: bool = False,
+        *, branch_after_turn: Optional[int] = None,
     ) -> None:
         """Validate a rollout request and append every sampled episode session."""
         if not prompt_records:
@@ -599,6 +601,8 @@ class AgentRunner:
         max_turns = getattr(self, "max_turns", 1)
         max_episode_tokens = getattr(self, "max_episode_tokens", None)
         environment_settings = dict(getattr(self, "environment_settings", {}))
+        if branch_after_turn is not None:
+            environment_settings["branch_after_turn"] = branch_after_turn
         interaction_mode = getattr(self, "interaction_mode", None)
         engine_version = getattr(self.engine, "policy_version", policy_version)
         if engine_version != policy_version:
@@ -608,7 +612,7 @@ class AgentRunner:
             )
         parent_environments = set()
         for prompt in prompt_records:
-            for sample_index in range(1 if one_parent else self.num_samples):
+            for sample_index in range(1 if branch_after_turn is not None else self.num_samples):
                 observation_encoder = self._build_observation_encoder(prompt) if self._owns_environments else None
                 episode_context = EpisodeContext(
                     prompt=prompt,
@@ -621,7 +625,7 @@ class AgentRunner:
                 )
                 environment = (ENVIRONMENTS.build(self.environment_name, episode_context)
                                if self._owns_environments else None)
-                if one_parent and self._owns_environments:
+                if branch_after_turn is not None and self._owns_environments:
                     if id(environment) in parent_environments:
                         raise ValueError("Parents require independent environments")
                     parent_environments.add(id(environment))
@@ -710,7 +714,7 @@ class AgentRunner:
             validate_branch_turn(after_turn, self.max_turns, self.num_samples)
             if len({prompt.prompt_id for prompt in prompt_records}) != len(prompt_records):
                 raise ValueError("Branch training requires unique prompt IDs")
-            self._populate_sessions(parents, prompt_records, policy_version, one_parent=True)
+            self._populate_sessions(parents, prompt_records, policy_version, branch_after_turn=after_turn)
         except Exception as error:  # pylint: disable=W0718
             local_error = error
         await self._synchronize_setup(parents, local_error)

@@ -114,10 +114,17 @@ def _validate_training_sizes(
         raise ValueError("data.max_prompt_length must be positive")
     if int(train.get("policy_update_epochs", 0)) <= 0:
         raise ValueError("train.policy_update_epochs must be positive")
-    gate = train.get("learning_gate", {})
+    _validate_learning_gate(train.get("learning_gate", {}))
+
+
+def _validate_learning_gate(gate: Mapping[str, Any]) -> None:
+    """Check opt-in numerical acceptance requirements."""
     if not isinstance(gate, Mapping):
         raise ValueError("train.learning_gate must be a mapping")
-    if float(gate.get("min_gradient_norm", 0.0)) < 0:
+    if not isinstance(gate.get("require_mixed_group", False), bool):
+        raise ValueError("train.learning_gate.require_mixed_group must be a boolean")
+    minimum = float(gate.get("min_gradient_norm", 0.0))
+    if not math.isfinite(minimum) or minimum < 0:
         raise ValueError("train.learning_gate.min_gradient_norm must be non-negative")
     gate_max_step = gate.get("max_step")
     valid_gate_step = isinstance(gate_max_step, int) and not isinstance(gate_max_step, bool)
@@ -504,6 +511,15 @@ def _validate_vllm(
     )
 
 
+def _validate_agent_template(agentic: Mapping[str, Any], runner: str) -> None:
+    """Keep tokenization and the generation marker under encoder control."""
+    if not isinstance(agentic.get("apply_chat_template", False), bool):
+        raise ValueError("agentic.apply_chat_template must be a boolean")
+    if validate_chat_template_kwargs(agentic.get("chat_template_kwargs"), section="agentic"):
+        if runner != "internal" or not agentic.get("apply_chat_template"):
+            raise ValueError("agentic.chat_template_kwargs requires internal agentic.apply_chat_template")
+
+
 def _validate_agentic(agentic: Mapping[str, Any]) -> None:
     """Validate the selected agent environment and turn limits."""
     runner = agentic.get("runner", "internal")
@@ -533,8 +549,7 @@ def _validate_agentic(agentic: Mapping[str, Any]) -> None:
     max_episode_tokens = agentic.get("max_episode_tokens")
     if max_episode_tokens is not None and int(max_episode_tokens) <= 0:
         raise ValueError("agentic.max_episode_tokens must be positive when configured")
-    if not isinstance(agentic.get("apply_chat_template", False), bool):
-        raise ValueError("agentic.apply_chat_template must be a boolean")
+    _validate_agent_template(agentic, runner)
     if runner == "codex":
         _validate_codex_agentic(agentic)
     if runner == "deepseek":
