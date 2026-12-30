@@ -230,6 +230,25 @@ GSM8K_RESULTS="$runs/unified" "$example/scripts/run_qwen3_4b_8npu.sh" unified
 
 离线运行时可设置 `EXTRA_WHEELS`，指向包含 `peft==0.21.2` 和 `accelerate==1.12.0` 两个 wheel 的目录。日志写入 `$GSM8K_RESULTS/train.log`，实际解析配置位于 `checkpoints/effective_config.json`。冒烟检查可在命令末尾加 `--train.max_steps=3`。
 
+### 八卡 A2 双轮白盒训练
+
+复用上面的模型和数据路径，运行[白盒配方](configs/qwen3_4b_gsm8k_whitebox_50step.yaml)。
+启动器固定使用 vLLM-Ascend 0.30.0 的 A2 镜像，需为最后一次保存预留一个检查点的空间。
+
+```bash
+GSM8K_RESULTS="$runs/whitebox" "$example/scripts/run_qwen3_4b_8npu.sh" whitebox
+```
+
+每个候选最多生成两次 JSON 动作，每次最多 512 个 token。问题、动作和计算器反馈共用 2048 个 token。
+`data.chat_template_kwargs` 和 `agentic.chat_template_kwargs` 均设置 `enable_thinking` 为假，
+保证数据预处理与内部智能体各轮使用相同的模板参数，无需修改原 tokenizer。
+
+训练前和最后一次更新后，在相同的 500 道题上用贪心解码比较 `validation/accuracy`。
+格式出错后修正并答对仍计一道正确，训练奖励保留格式罚分。
+`rollout/interaction_error_ratio` 统计有解析错误的回合占比。每步检查梯度范数有限且为正、策略版本匹配，
+并通过 `train.learning_gate.require_mixed_group` 要求至少一组候选的奖励有差异。
+这些检查用于发现训练信号缺失，实际学习效果要看独立评测集的准确率。
+
 ### 启动十六卡实验
 
 在已安装 Hyper-RL、vLLM-Ascend 0.30 及所需算子的容器内，从仓库根目录依次运行。完整 Qwen3-30B-A3B 使用训练 FSDP8/TP2/EP8，rollout DP8/TP2/EP16。两份配方均启用 decode 全图，每个 engine 最大并发 128。启动器在 `GSM8K_RESULTS` 下为每次运行创建单独目录。

@@ -17,10 +17,13 @@
 import asyncio
 from dataclasses import replace
 import hashlib
-from typing import Any, Optional, Sequence
+from typing import Any, Optional, Sequence, Union
 
+import torch.distributed as dist
+
+from hyper_rl.agentic.core.branches import branch_group_id, restore_branches
 from hyper_rl.agentic.core.chat_template import TokenizerChatTemplateEncoder
-from hyper_rl.agentic.core.session import AgentSession
+from hyper_rl.agentic.core.session import AgentSession, SessionSnapshot
 from hyper_rl.agentic.core.types import (
     Action,
     EpisodeContext,
@@ -73,7 +76,7 @@ class AgentRunner:
         settings: GenerationSettings,
         max_episode_tokens: Optional[int] = None,
         environment_settings: Optional[dict[str, Any]] = None,
-        interaction_mode: InteractionMode | str | None = None,
+        interaction_mode: Optional[Union[InteractionMode, str]] = None,
     ) -> None:
         """Initialize batched agent rollout settings and dependencies."""
         if num_samples <= 0:
@@ -133,7 +136,9 @@ class AgentRunner:
             return self._encode_observation
         input_ids = prompt.metadata.get("input_ids")
         device = None if input_ids is None else input_ids.device
-        return TokenizerChatTemplateEncoder(self.tokenizer, device=device)
+        return TokenizerChatTemplateEncoder(
+            self.tokenizer, device=device, chat_template_kwargs=environment_settings.get("chat_template_kwargs"),
+        )
 
     def _left_pad_sessions(
         self,
@@ -204,6 +209,13 @@ class AgentRunner:
             return eos_prefix_mask
         return explicit_mask.bool() & eos_prefix_mask
 
+    @staticmethod
+    def _seed_namespace(session: AgentSession) -> str:
+        group = session.episode_context.branch_group_id
+        if group is not None:
+            return f"{group}:{session.turn_count}"
+        return session.prompt.prompt_id
+
     def _prepare_generation_request(
         self,
         sessions: Sequence[AgentSession],
@@ -217,7 +229,7 @@ class AgentRunner:
             row_seeds = tuple(
                 _canonical_row_seed(
                     turn_settings.seed,
-                    session.prompt.prompt_id,
+                    self._seed_namespace(session),
                     session.sample_index,
                     self.num_samples,
                 )
@@ -293,6 +305,8 @@ class AgentRunner:
             session = sessions[row]
             active_sessions.append(session)
             action = self._decoded_action(action_texts[action_index], row, result, response_ids, response_mask)
+            if session.episode_context.branch_group_id is not None and not action.token_ids.numel():
+                raise ValueError("Branch generation returned an empty action")
             if action.router_trace is not None:
                 token_count = int(session.token_ids.numel() + action.token_ids.numel())
                 if action.router_trace.expert_ids.shape[0] < token_count:
@@ -453,16 +467,21 @@ class AgentRunner:
         return results
 
     async def _run_session_turns(self, sessions: Sequence[AgentSession]) -> float:
-        """Start sessions, execute synchronized turns, and finalize turn limits."""
-        local_error = None
-        try:
-            await self._run_environment_batch(sessions)
-        except Exception as error:  # pylint: disable=W0718
-            local_error = error
-        self._synchronize_error(local_error, "agent session start")
+        """Run all ordinary turns, or just the remaining turns of restored local branches."""
+        branched = sessions[0].episode_context.branch_group_id is not None
+        start = 0
+        if not branched:
+            local_error = None
+            try:
+                await self._run_environment_batch(sessions)
+            except Exception as error:  # pylint: disable=W0718
+                local_error = error
+            self._synchronize_error(local_error, "agent session start")
+        else:
+            start = sessions[0].turn_count
         generation_seconds = 0.0
         # A fixed loop count keeps collective ordering identical across ranks.
-        for _ in range(self.max_turns):
+        for _ in range(start, self.max_turns):
             active_before_generation = []
             request = None
             local_error = None
@@ -473,8 +492,14 @@ class AgentRunner:
             self._synchronize_error(local_error, "generation request preparation")
             if request is None:
                 raise RuntimeError("Generation request preparation failed without a synchronized error")
+            if branched:
+                if not any(active_before_generation):
+                    break
+                self._check_branch_policy(sessions[0].policy_version)
             prompt_length = int(request.input_ids.shape[1])
             result = self.engine.generate(request)
+            if branched and result.worker_policy_version != sessions[0].policy_version:
+                raise RuntimeError("Branch generation requires the snapshot worker policy version")
             local_error = None
             try:
                 generation_seconds += result.generation_seconds
@@ -619,6 +644,46 @@ class AgentRunner:
         if batch is None:
             raise RuntimeError("Experience batch construction failed without a synchronized error")
         return batch
+
+    def _check_branch_policy(self, policy_version: int) -> None:
+        if getattr(self.engine, "policy_version", None) != policy_version:
+            raise RuntimeError("Branch rollout requires the currently published policy version")
+
+    async def rollout_branches_async(
+        self, snapshot: SessionSnapshot, *, snapshot_id: str, policy_version: int,
+    ) -> ExperienceBatch:
+        """Sample one complete local GRPO group with the shared prefix excluded from loss.
+
+        Args:
+            snapshot: Trusted owner snapshot captured at a decision boundary.
+            snapshot_id: Stable identifier unique to this fork point within the parent episode.
+            policy_version: Published version that produced the prefix.
+
+        Returns:
+            One batch containing all num_samples suffixes, including unsuccessful ones.
+        """
+        if not self._owns_environments or (dist.is_initialized() and dist.get_world_size() > 1):
+            raise RuntimeError("Branch rollout requires a single-process environment owner")
+        self._check_branch_policy(policy_version)
+        if (snapshot.context.max_turns != self.max_turns or snapshot.max_episode_tokens != self.max_episode_tokens
+                or snapshot.max_observation_tokens != self.max_observation_tokens
+                or snapshot.context.interaction_mode != self.interaction_mode):
+            raise ValueError("Branch interaction mode and budgets must match the snapshot")
+        if self.environment_settings.get("defer_reward_model") or snapshot.context.settings.get("defer_reward_model"):
+            raise ValueError("Branch rollout requires incremental environment rewards")
+        group_id = branch_group_id(self.environment_name, snapshot, snapshot_id)
+        sessions: list[AgentSession] = []
+        try:
+            await restore_branches(
+                snapshot, ENVIRONMENTS.get(self.environment_name), self.num_samples, sessions,
+                policy_version=policy_version, group_id=group_id,
+            )
+        except BaseException:
+            await self._gather_session_operations("branch cleanup", *(session.close() for session in sessions))
+            raise
+        rows, seconds = await self._run_sessions(sessions)
+        self._check_branch_policy(policy_version)
+        return self._build_batch(rows, seconds)
 
     async def rollout_async(
         self,

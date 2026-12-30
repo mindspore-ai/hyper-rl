@@ -580,6 +580,26 @@ def _episode_reward_details(trajectories, rewards):
     return component_sums, status_counts, group_rewards
 
 
+def _success_record(trajectories, rewards, metadata):
+    """Keep task success separate from scalar and model reward summaries."""
+    return {
+        "success_sum": sum(
+            float(trajectory.reward_components.get("success", trajectory.reward_components.get(
+                "correctness", reward if metadata.get("reward_status") != "scored" else 0.0,
+            ))) for trajectory, reward in zip(trajectories, rewards)
+        ),
+        "success_count": sum(
+            int(metadata.get("reward_status") != "scored"
+                or "success" in trajectory.reward_components
+                or "correctness" in trajectory.reward_components)
+            for trajectory in trajectories
+        ),
+        "model_scored": metadata.get("reward_status") == "scored",
+        "reward_request_count": int(metadata.get("reward_request_count", 0)),
+        "reward_retry_count": int(metadata.get("reward_retry_count", 0)),
+    }
+
+
 def _local_rollout_record(
     rollout: ExperienceBatch,
     batch: Mapping[str, Any],
@@ -604,25 +624,18 @@ def _local_rollout_record(
     return {
         "component_sums": component_sums,
         "status_counts": status_counts,
-        "success_sum": sum(
-            float(trajectory.reward_components.get("success", trajectory.reward_components.get(
-                "correctness", reward if metadata.get("reward_status") != "scored" else 0.0,
-            ))) for trajectory, reward in zip(trajectories, rewards)
-        ),
-        "success_count": sum(
-            int(metadata.get("reward_status") != "scored"
-                or "success" in trajectory.reward_components
-                or "correctness" in trajectory.reward_components)
-            for trajectory in trajectories
-        ),
-        "model_scored": metadata.get("reward_status") == "scored",
-        "reward_request_count": int(metadata.get("reward_request_count", 0)),
-        "reward_retry_count": int(metadata.get("reward_retry_count", 0)),
+        **_success_record(trajectories, rewards, metadata),
         "reward_sum": float(sum(rewards)),
         "reward_square_sum": float(sum(reward * reward for reward in rewards)),
         "reward_count": len(rewards),
         "reward_min": float(min(rewards, default=math.inf)),
         "reward_max": float(max(rewards, default=-math.inf)),
+        "group_count": len(group_rewards),
+        "interaction_error_count": sum(
+            1 for trajectory in trajectories
+            for info in trajectory.metadata.get("turn_infos", ()) if "interaction_error" in info
+        ),
+        "turn_count": sum(len(trajectory.metadata.get("turn_infos", ())) for trajectory in trajectories),
         "zero_std_groups": sum(
             int(max(group) == min(group)) for group in group_rewards.values()
         ),
@@ -669,6 +682,22 @@ def _add_scoring_metrics(metrics, records, reward_count):
         metrics["reward/retry_count"] = float(sum(record["reward_retry_count"] for record in records))
 
 
+def _group_and_turn_metrics(records: list[dict[str, Any]]) -> dict[str, float]:
+    """Aggregate complete prompt groups and count parser errors per recorded turn."""
+    metrics = {
+        "reward/group_count": float(sum(record["group_count"] for record in records)),
+        "reward/zero_std_groups": float(
+            sum(record["zero_std_groups"] for record in records)
+        ),
+    }
+    turns = sum(record["turn_count"] for record in records)
+    if turns:
+        errors = sum(record["interaction_error_count"] for record in records)
+        metrics["rollout/interaction_error_count"] = float(errors)
+        metrics["rollout/interaction_error_ratio"] = errors / turns
+    return metrics
+
+
 def _rollout_metrics(records: list[dict[str, Any]]) -> dict[str, float]:
     """Merge rollout reward, response-length, and throughput statistics."""
     reward_sum = sum(record["reward_sum"] for record in records)
@@ -697,9 +726,7 @@ def _rollout_metrics(records: list[dict[str, Any]]) -> dict[str, float]:
         "reward/std": math.sqrt(reward_variance),
         "reward/min": min(record["reward_min"] for record in records),
         "reward/max": max(record["reward_max"] for record in records),
-        "reward/zero_std_groups": float(
-            sum(record["zero_std_groups"] for record in records)
-        ),
+        **_group_and_turn_metrics(records),
         "rollout/response_length_mean": length_mean,
         "rollout/response_length_std": math.sqrt(length_variance),
         "rollout/response_length_min": float(
@@ -766,7 +793,7 @@ def enforce_learning_gate(
         failures = []
         gradient_norm = float(metrics["train/gradient_norm"])
         minimum_gradient = float(config.get("min_gradient_norm", 0.0))
-        if gradient_norm <= minimum_gradient:
+        if not math.isfinite(gradient_norm) or gradient_norm <= minimum_gradient:
             failures.append(
                 f"Learning gate requires gradient_norm > {minimum_gradient}, "
                 f"got {gradient_norm}"
@@ -774,12 +801,17 @@ def enforce_learning_gate(
         reward_minimum = float(metrics.get("reward/min", 0.0))
         reward_maximum = float(metrics.get("reward/max", 0.0))
         if bool(config.get("require_mixed_rewards", False)) and (
-            reward_maximum <= reward_minimum
+            not math.isfinite(reward_minimum) or not math.isfinite(reward_maximum) or reward_maximum <= reward_minimum
         ):
             failures.append(
                 "Learning gate requires nonzero global reward variance, "
                 f"got reward/min={reward_minimum} and reward/max={reward_maximum}"
             )
+        if config.get("require_mixed_group", False):
+            groups = metrics.get("reward/group_count", 0)
+            constant = metrics.get("reward/zero_std_groups", groups)
+            if not 0 <= constant < groups:
+                failures.append("Learning gate requires at least one group with different rewards")
         if int(metrics.get("policy/version", -1)) != step:
             failures.append(
                 f"Learning gate expected policy version {step}, "

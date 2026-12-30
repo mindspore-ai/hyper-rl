@@ -184,6 +184,27 @@ GSM8K_RESULTS="$runs/unified" "$example/scripts/run_qwen3_4b_8npu.sh" unified
 
 For offline installation, set `EXTRA_WHEELS` to a directory containing the wheels for `peft==0.21.2` and `accelerate==1.12.0`. Logs go to `$GSM8K_RESULTS/train.log`. The resolved configuration is in `checkpoints/effective_config.json`. Append `--train.max_steps=3` for a short smoke run.
 
+### Two-turn white-box training on eight A2 devices
+
+Use the same model and data paths with the [white-box recipe](configs/qwen3_4b_gsm8k_whitebox_50step.yaml).
+The launcher pins the A2 runtime with vLLM-Ascend 0.30.0. Reserve space for one final checkpoint.
+
+```bash
+GSM8K_RESULTS="$runs/whitebox" "$example/scripts/run_qwen3_4b_8npu.sh" whitebox
+```
+
+Each candidate gets up to two JSON actions of at most 512 tokens each, with one 2,048-token budget
+for the question, actions and calculator feedback together. Both `data.chat_template_kwargs` and
+`agentic.chat_template_kwargs` set `enable_thinking` to false so the dataset and internal agent use the
+same template settings on every turn. The original tokenizer stays unchanged.
+
+Compare greedy `validation/accuracy` on the same 500 examples before training and after the last update.
+A correct final answer counts once even after a parser error. Training reward still includes the penalty.
+`rollout/interaction_error_ratio` measures parser errors per recorded turn. Each step requires a finite positive
+gradient norm, the expected policy version and at least one group with different rewards
+(`train.learning_gate.require_mixed_group`). These checks detect missing training signals.
+Use held-out accuracy to assess learning.
+
 ### Launch on sixteen devices
 
 Run sequentially from the repository root inside a container with Hyper-RL, vLLM-Ascend 0.30 and the required operators installed. The full Qwen3-30B-A3B model uses FSDP8/TP2/EP8 for training and DP8/TP2/EP16 for rollout. Both recipes use full decode graphs and up to 128 sequences per engine. The launcher creates a separate run directory under `GSM8K_RESULTS` for each invocation.
