@@ -16,6 +16,8 @@
 | 共享优化器与驻留 | optimizer、accelerator | `hyper_rl/workers/engine/` | optimizer precision、phase offload、checkpoint 测试 |
 | 动态 batching / DP balance | 三类 token budget、`balance_dp_tokens` | `hyper_rl/workers/input/` | 分批预算、梯度、行顺序测试 |
 | Agent 及真实轨迹 | `agentic`、examples | `hyper_rl/agentic/`、`hyper_rl/data/` | `tests/ut/agentic/`、`data/` |
+| 标准白盒快照 | `AgentSession.snapshot()`, `AgentSession.from_snapshot()` | `hyper_rl/agentic/core/session.py` | `tests/ut/agentic/test_session_snapshot.py` |
+| 白盒分叉采样 | `AgentRunner.rollout_branches_async()` | `hyper_rl/agentic/core/trajectory_runner.py`, `hyper_rl/agentic/core/branches.py` | `tests/ut/agentic/test_branches.py` |
 | native-vLLM | `model_implementation: native` | `hyper_rl/rollout/vllm.py`、`vllm_plugin.py` | rollout runtime、plugin、sampler 测试 |
 | full_gather IPC/HCCL | weight_sync、deployment | `hyper_rl/weight_sync/` | transaction、transport、worker 和 MoE 映射测试 |
 | RM | `reward_model` | `hyper_rl/reward_model/runtime.py` | `tests/ut/reward_model/` |

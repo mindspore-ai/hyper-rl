@@ -10,6 +10,9 @@
 配置拆分为 schema、resolve、limits 和 validate；模型替换规则直接在本次 RL YAML 中声明。
 数据合同在 `data/`，算法和角色在 `algorithm/`、`workers/`，生成与权重发布在 `rollout/`，CPU 异步协议在 `async_runtime/`。
 
+[同步 GRPO 分叉](agentic_rl.zh.md#同步-grpo-训练中的分叉)由组装层仅向训练管理器传入触发回合。
+内部执行器在同一进程内管理父会话和恢复的分支。策略发布和评测沿用原有调度。
+
 仅保留 native-vLLM 和流式 full_gather，按部署选择 IPC/HCCL。
 旧 consistency、Hyper 推理模型和 direct_reshard 已删除；新版 checkpoint 显式采用 schema 2，不兼容历史快照。
 GRPO/PPO/GSPO、MoE、RM、Teacher、Agent 及两种异步模式继续遵守原有支持矩阵；目录迁移不扩展支持范围。

@@ -52,6 +52,84 @@ DeepSeek 的实现目录是 `hyper_rl/agentic/ds_harness/`，YAML 中的 runner 
 已完成的 session 仍保留一个 dummy batch row，以保证所有分布式 rank 执行相同数量的 generation collective；
 dummy 输出会被丢弃，不进入训练。
 
+#### 标准白盒的进程内快照与恢复
+
+仅在环境能恢复全部本地状态时选择此接口。环境声明非空的 `snapshot_version`，实现异步的
+`snapshot() -> bytes` 和 `restore(state: bytes) -> None`。环境负责随机数流、可恢复的工具状态和格式版本。
+会话负责原始 Token、动作掩码、采样概率、逐轮奖励、历史、策略版本及剩余预算。
+[多轮 GSM8K 示例](../examples/gsm8k/agent.py) 中，计算器在调用之间没有可变状态，因此快照载荷为空。
+
+在拥有环境的进程中，等待 `start()` 或 `apply()` 完成后、下一次生成前调用。以下示例以已启动的 GSM8K 会话为例。
+`served_version` 必须是调用方核实的当前推理策略版本。
+
+```python
+from examples.gsm8k.agent import build_gsm8k_environment
+from hyper_rl.agentic import AgentSession
+
+saved = await session.snapshot()
+replay = await AgentSession.from_snapshot(
+    saved, build_gsm8k_environment, policy_version=served_version
+)
+try:
+    transition = await replay.apply(next_action)
+finally:
+    await replay.close()
+```
+
+恢复工厂每次必须创建独立环境。恢复不会执行 `reset()`，也不会重新调用历史工具。
+普通函数或绑定方法形式的编码器必须无状态。有状态编码器应实现 `clone_for_snapshot()`，返回独立副本。
+处于工具调用中、已关闭、已结束、策略版本不一致或缺少恢复能力的会话会拒绝操作。
+外部不可逆操作无法靠会话快照撤销，禁止把这类工具当成可恢复工具。
+
+用 `from_snapshot()` 回放时，候选身份和前缀损失掩码保持不变。默认训练循环不自动创建快照。
+
+#### 从同一快照采样一组后续动作
+
+本地 GRPO 实验需要单进程环境所有者和已注册的可恢复环境。构造 `runner` 时用 `num_samples` 指定分支数，
+交互模式、回合数和 token 预算与父会话保持一致。下例沿用上文的 `saved`，`preparer` 为使用 GRPO 的 `ExperiencePreparer`。
+
+```python
+branches = await runner.rollout_branches_async(
+    saved, snapshot_id="after-calculator-1", policy_version=served_version
+)
+targets = preparer.prepare_targets(branches)
+```
+
+同一父候选的每个分叉点都要使用唯一的 `snapshot_id`。复用标识会得到相同的组身份，固定种子时也会复用逐轮采样种子。
+环境工厂收到快照中的任务设置、同组共享的 `EpisodeContext.branch_group_id` 和从零起算的分支索引 `sample_index`。
+外部工作区需按组和分支索引共同隔离。引擎须报告已发布版本和每次生成的工作进程版本。
+
+第一次生成直接读取快照中的 token。共享前缀参与注意力计算，前缀动作的直接损失为零。
+环境可见从任务起点累计的奖励和轮次。训练奖励、分项得分、工具计数和逐轮诊断只统计分叉后的增量。
+请按回合返回新增奖励，避免终局评分重复计算过程奖励。计算优势前保留完整组，包括答错的分支。
+单分支可用于回放检查，同组没有其他候选时无法产生相对优势。
+
+恢复、工具执行或生成发生异常时整组拒收。目前不支持嵌套分叉、延后模型评分或分布式运行。
+此接口需要显式调用，默认训练器不会调度分叉。
+
+#### 同步 GRPO 训练中的分叉
+
+使用单个训练进程和支持快照恢复的内部环境时，可将以下字段合入 GRPO 配方。选择能保持活跃到指定回合的环境。
+已有配方满足这些条件时，也可在命令行传入 `--agentic.branch_after_turn=1`。
+
+```yaml
+agentic:
+  runner: internal
+  interaction_mode: multi_turn
+  max_turns: 3
+  branch_after_turn: 1
+rollout:
+  num_return_sequences: 4
+```
+
+同一批内的提示 ID 必须唯一。训练管理器为每个提示采样一个父候选，在第一个动作和反馈结束后保存快照，
+恢复出四个独立候选。每个候选最多还能执行两次动作，沿用父会话剩余的 token 预算。
+生成时间只计一次父候选开销，动作计数、训练奖励和损失掩码只覆盖后缀。评测始终从原问题开始运行一条完整轨迹。
+
+省略 `agentic.branch_after_turn` 或设为 `null` 时使用普通采样。分叉回合必须为小于 `max_turns` 的正整数，
+每组至少两个候选。如果父候选提前作答、耗尽上下文、快照恢复失败或策略版本不一致，训练器在优化前拒收整批，
+不重试，也不混入普通样本。分叉模式不支持异步训练、外部执行器、模型奖励和蒸馏。
+
 ### 单轮 code 环境
 
 `examples.code.agent` 注册 `code_stdio`，使用同一个 internal runner 完成一次 Python stdio 生成与远程判题。

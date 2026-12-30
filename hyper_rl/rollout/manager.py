@@ -18,6 +18,7 @@ from __future__ import annotations
 
 __all__ = ["CodexRolloutManager", "DeepSeekRolloutManager", "RolloutManager"]
 
+import asyncio
 from typing import Any, Optional, Sequence
 
 from hyper_rl.agentic import AgentRunner, ProgramAgentRunner
@@ -86,6 +87,7 @@ class RolloutManager:
         environment_settings: Optional[dict[str, Any]] = None,
         interaction_mode: Optional[str] = None,
         collect_router_trace: bool = False,
+        branch_after_turn: Optional[int] = None,
     ) -> None:
         """Initialize rollout orchestration and generation settings."""
         settings = _generation_settings(
@@ -102,6 +104,7 @@ class RolloutManager:
             eos_token_ids=eos_token_ids,
             collect_router_trace=collect_router_trace,
         )
+        self.branch_after_turn = branch_after_turn
         self.agent_runner = AgentRunner(
             engine=engine,
             tokenizer=tokenizer,
@@ -121,6 +124,10 @@ class RolloutManager:
         policy_version: int = 0,
     ) -> ExperienceBatch:
         """Run agent episodes and return their padded training batch."""
+        if self.branch_after_turn is not None:
+            return asyncio.run(self.agent_runner.rollout_from_turn_async(
+                prompt_records, after_turn=self.branch_after_turn, policy_version=policy_version,
+            ))
         return self.agent_runner.rollout(prompt_records, policy_version)
 
 

@@ -69,6 +69,7 @@ Episode/call IDs, worker policy versions, behavior probabilities, and complete c
 
 The internal runner drives environments and tools; Codex/DeepSeek harnesses preserve multi-turn programs and per-call trajectories.
 A complete episode reward may attach to multiple calls, but discontinuous model calls must not be joined into a fabricated token sequence.
+For local white-box branches, `AgentRunner` admits a complete group and `AgentSession` preserves context while selecting suffix actions and incremental rewards.
 
 ### Agentic Harness
 
