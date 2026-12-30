@@ -216,15 +216,17 @@ def _load_row_adapter(
     return adapter
 
 
-def validate_chat_template_kwargs(value: Optional[Mapping[str, Any]]) -> dict[str, Any]:
+def validate_chat_template_kwargs(
+    value: Optional[Mapping[str, Any]], *, section: str = "data",
+) -> dict[str, Any]:
     """Validate optional model template controls without changing tokenization contracts."""
     if value is not None and not isinstance(value, Mapping):
-        raise ValueError("data.chat_template_kwargs must be a mapping")
+        raise ValueError(f"{section}.chat_template_kwargs must be a mapping")
     options = dict(value or {})
     protected = {"tokenize", "add_generation_prompt", "truncation", "max_length", "return_dict",
                  "return_tensors", "tokenizer_kwargs"}
     if set(options) & protected or any(not isinstance(key, str) for key in options):
-        raise ValueError("data.chat_template_kwargs cannot override tokenization or length controls")
+        raise ValueError(f"{section}.chat_template_kwargs cannot override tokenization or length controls")
     return options
 
 
@@ -522,6 +524,7 @@ class StatefulPromptSource:
 
     def __init__(self, config: Mapping[str, Any], tokenizer: Any, seed: int,
                  state: dict | None = None) -> None:
+        """Start or restore the deterministic prompt stream."""
         dataset = PromptDataset.from_config(config, tokenizer)
         self.loader, self.sampler = build_train_dataloader(
             dataset, functools.partial(collate_prompt_samples, pad_token_id=tokenizer.pad_token_id),

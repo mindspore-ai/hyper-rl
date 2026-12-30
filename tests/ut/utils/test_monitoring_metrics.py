@@ -14,7 +14,7 @@
 # ============================================================================
 """CPU unit tests for distributed Hyper-RL monitoring metrics."""
 # Local test doubles are not public APIs; the suite intentionally uses Torch CPU tensors.
-# pylint: disable=missing-public-docstring
+# pylint: disable=missing-public-docstring,protected-access
 
 from dataclasses import replace
 from types import SimpleNamespace
@@ -24,7 +24,7 @@ import pytest
 import torch
 
 import hyper_rl.utils.monitoring.metrics as metrics_module
-from hyper_rl.data.contracts import Trajectory
+from hyper_rl.data.contracts import Trajectory, Turn
 from hyper_rl.utils.monitoring.metrics import (
     ActorMetricAccumulator,
     ActorMicroBatchMetrics,
@@ -142,6 +142,57 @@ def _trajectory(
 
 
 
+def test_branch_counts_separate_shared_tokens_and_suffix_tools() -> None:
+    """Report two logical parents across two owners even when each has multiple suffixes."""
+    mask = torch.tensor([False, False, False, False, True])
+    turns = (Turn("user", "q", 0, 1, False), Turn("assistant", "call", 1, 3, False),
+             Turn("tool", "result", 3, 4, False, {"tool_call_ids": ("a", "b")}),
+             Turn("assistant", "answer", 4, 5, True))
+    records = []
+    for group in ("a", "b"):
+        rows = [replace(_trajectory(f"{group}{i}", group, mask, float(i), False), turns=turns,
+                        metadata={"prefix_tokens": 4, "parent_trajectory_id": group, "tool_call_count": i})
+                for i in range(2)]
+        rollout = SimpleNamespace(trajectories=rows, action_mask=mask.repeat(2, 1),
+                                  rewards=torch.tensor([0., 1.]), generation_seconds=1.)
+        records.append(metrics_module._local_rollout_record(rollout, {"sample_indices": []}, step=1, sample_limit=0))
+    metrics = metrics_module._rollout_metrics(records)
+    assert metrics["branch/parent_count"] == metrics["branch/prefix_tool_turns"] == 2
+    assert metrics["branch/prefix_action_tokens"] == metrics["branch/prefix_tool_calls"] == 4
+    assert metrics["branch/suffix_tool_calls"] == 2
+    assert metrics["rollout/generated_tokens"] == 4
+
+
+def test_whitebox_group_and_parser_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Between-prompt reward differences alone cannot supply a GRPO update."""
+    mask = torch.tensor([False, True])
+    rows = [_trajectory(str(i), str(i // 2), mask, float(i // 2), False) for i in range(4)]
+    rows[0].metadata["turn_infos"] = ({"interaction_error": "bad JSON"}, {})
+    rows[1].metadata["turn_infos"] = ({},)
+    rollout = SimpleNamespace(trajectories=rows, action_mask=mask.repeat(4, 1),
+                              rewards=torch.tensor([0., 0., 1., 1.]), generation_seconds=1.)
+    record = metrics_module._local_rollout_record(rollout, {"sample_indices": []}, step=1, sample_limit=0)
+    metrics = metrics_module._rollout_metrics([record])
+    assert metrics["reward/group_count"] == metrics["reward/zero_std_groups"] == 2
+    assert metrics["rollout/interaction_error_count"] == 1
+    assert metrics["rollout/interaction_error_ratio"] == pytest.approx(1 / 3)
+    monkeypatch.setattr(metrics_module.dist, "get_rank", lambda: 0)
+    metrics.update({"policy/version": 1, "train/gradient_norm": 0.5})
+    options = {"enabled": True, "require_mixed_rewards": True}
+
+    def check() -> None:
+        enforce_learning_gate(metrics, step=1, config=options, run_synchronized=lambda _, callback: callback())
+
+    check()
+    options["require_mixed_group"] = True
+    with pytest.raises(RuntimeError, match="at least one group"):
+        check()
+    metrics["reward/zero_std_groups"] = 1
+    check()
+    for norm in (0.0, float("inf"), float("nan")):
+        metrics["train/gradient_norm"] = norm
+        with pytest.raises(RuntimeError, match="gradient_norm"):
+            check()
 
 
 def test_learning_gate_accepts_valid_learning_evidence(

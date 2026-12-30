@@ -63,6 +63,7 @@ episode/call ID、worker policy version、行为概率和完整上下文随重�
 
 internal runner 驱动环境与工具，Codex/DeepSeek harness 保留多轮程序和逐调用轨迹。
 完整 episode 奖励可以附着到多个调用，但不能把不连续的模型调用拼成一条虚假 token 序列。
+单进程白盒分叉由 `AgentRunner` 负责完整组准入，`AgentSession` 保留条件上下文并限定后缀动作和增量奖励。
 
 ### Agentic Harness
 

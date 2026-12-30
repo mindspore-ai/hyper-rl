@@ -545,7 +545,8 @@ class _TrainerBuilder:
     def _build_rollout_runtime(self) -> None:
         """Build the selected generation engine and train/evaluation rollout managers."""
         rollout_config = required_mapping(self.resolved_config, "rollout")
-        agentic_config = required_mapping(self.resolved_config, "agentic")
+        agentic_config = dict(required_mapping(self.resolved_config, "agentic"))
+        branch_turn = agentic_config.pop("branch_after_turn", None)
         evaluation_config = required_mapping(self.resolved_config, "evaluation")
         self.rollout_engine = build_rollout_engine(
             rollout_config,
@@ -565,11 +566,8 @@ class _TrainerBuilder:
                 "environment_name": str(agentic_config["environment"]),
                 "max_turns": int(agentic_config["max_turns"]),
                 "max_observation_tokens": int(agentic_config["max_observation_tokens"]),
-                "max_episode_tokens": (
-                    None
-                    if agentic_config.get("max_episode_tokens") is None
-                    else int(agentic_config["max_episode_tokens"])
-                ),
+                "max_episode_tokens": (None if agentic_config.get("max_episode_tokens") is None
+                                       else int(agentic_config["max_episode_tokens"])),
                 "environment_settings": {
                     **agentic_config,
                     **({"defer_reward_model": True} if "reward_model" in self.resolved_config else {}),
@@ -591,6 +589,8 @@ class _TrainerBuilder:
             "ignore_eos": bool(rollout_config.get("ignore_eos", False)),
             "do_sample": True,
         }
+        if branch_turn is not None:
+            generation_kwargs["branch_after_turn"] = branch_turn
         if router_replay_mode(self.resolved_config) == "R3":
             generation_kwargs["collect_router_trace"] = True
         self.codex_runtime: Optional[CodexRuntime] = None

@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 from typing import Any, Mapping, Optional
 import torch
+from hyper_rl.agentic.core.branches import validate_branch_turn
 from hyper_rl.agentic.core.types import InteractionMode
 from hyper_rl.agentic.envs.environment import ENVIRONMENTS, load_agentic_module
 from hyper_rl.algorithm.loss import RLAlgorithm
@@ -113,10 +114,17 @@ def _validate_training_sizes(
         raise ValueError("data.max_prompt_length must be positive")
     if int(train.get("policy_update_epochs", 0)) <= 0:
         raise ValueError("train.policy_update_epochs must be positive")
-    gate = train.get("learning_gate", {})
+    _validate_learning_gate(train.get("learning_gate", {}))
+
+
+def _validate_learning_gate(gate: Mapping[str, Any]) -> None:
+    """Check opt-in numerical acceptance requirements."""
     if not isinstance(gate, Mapping):
         raise ValueError("train.learning_gate must be a mapping")
-    if float(gate.get("min_gradient_norm", 0.0)) < 0:
+    if not isinstance(gate.get("require_mixed_group", False), bool):
+        raise ValueError("train.learning_gate.require_mixed_group must be a boolean")
+    minimum = float(gate.get("min_gradient_norm", 0.0))
+    if not math.isfinite(minimum) or minimum < 0:
         raise ValueError("train.learning_gate.min_gradient_norm must be non-negative")
     gate_max_step = gate.get("max_step")
     valid_gate_step = isinstance(gate_max_step, int) and not isinstance(gate_max_step, bool)
@@ -503,6 +511,15 @@ def _validate_vllm(
     )
 
 
+def _validate_agent_template(agentic: Mapping[str, Any], runner: str) -> None:
+    """Keep tokenization and the generation marker under encoder control."""
+    if not isinstance(agentic.get("apply_chat_template", False), bool):
+        raise ValueError("agentic.apply_chat_template must be a boolean")
+    if validate_chat_template_kwargs(agentic.get("chat_template_kwargs"), section="agentic"):
+        if runner != "internal" or not agentic.get("apply_chat_template"):
+            raise ValueError("agentic.chat_template_kwargs requires internal agentic.apply_chat_template")
+
+
 def _validate_agentic(agentic: Mapping[str, Any]) -> None:
     """Validate the selected agent environment and turn limits."""
     runner = agentic.get("runner", "internal")
@@ -532,8 +549,7 @@ def _validate_agentic(agentic: Mapping[str, Any]) -> None:
     max_episode_tokens = agentic.get("max_episode_tokens")
     if max_episode_tokens is not None and int(max_episode_tokens) <= 0:
         raise ValueError("agentic.max_episode_tokens must be positive when configured")
-    if not isinstance(agentic.get("apply_chat_template", False), bool):
-        raise ValueError("agentic.apply_chat_template must be a boolean")
+    _validate_agent_template(agentic, runner)
     if runner == "codex":
         _validate_codex_agentic(agentic)
     if runner == "deepseek":
@@ -888,6 +904,20 @@ def _validate_accelerator_options(
     if "plan_overrides" not in train or not isinstance(train["plan_overrides"], list):
         raise ValueError("train.plan_overrides must explicitly declare a list of HP rules")
 
+
+def _validate_branch_training(config: Mapping[str, Any], algorithm: RLAlgorithm) -> None:
+    """Keep automatic snapshots on the synchronous internal GRPO path."""
+    agent = required_mapping(config, "agentic")
+    turn = agent.get("branch_after_turn")
+    if turn is None:
+        return
+    validate_branch_turn(turn, int(agent.get("max_turns", 0)), config["rollout"].get("num_return_sequences"))
+    if agent.get("runner", "internal") != "internal" or algorithm.name != "grpo":
+        raise ValueError("agentic.branch_after_turn requires internal GRPO")
+    if "reward_model" in config or parse_distillation_config(config.get("distillation")).enabled:
+        raise ValueError("agentic.branch_after_turn requires incremental environment rewards without distillation")
+
+
 def validate_config(config: Mapping[str, Any], algorithm: RLAlgorithm) -> None:
     """Validate Hyper-RL configuration before distributed startup."""
     validate_unified_config(config)
@@ -910,6 +940,7 @@ def validate_config(config: Mapping[str, Any], algorithm: RLAlgorithm) -> None:
     if train.get("model_init_cpu_threads") is not None:
         _positive_integer(train, "model_init_cpu_threads", "train")
     accelerator = required_mapping(train, "accelerator")
+    _validate_branch_training(config, algorithm)
     _validate_training_residency(config, algorithm)
     _validate_accelerator_options(train, accelerator, config, algorithm)
     _validate_training_optimizer(train, rollout, model, algorithm)
@@ -1106,6 +1137,8 @@ def _validate_codex_mcp_servers(codex: Mapping[str, Any]) -> None:
 
 def validate_async_config(config: Mapping[str, Any]) -> AsyncTrainingConfig:
     """Admit only validated GRPO/topology/task combinations before creating models."""
+    _require_async(config.get("agentic", {}).get("branch_after_turn") is None,
+                   "agentic.branch_after_turn requires synchronous training")
     validate_unified_config(config)
     settings = AsyncTrainingConfig.from_mapping(config.get("async_training", {}))
     data, rollout, agent = (config.get(key, {}) for key in ("data", "rollout", "agentic"))
@@ -1198,6 +1231,8 @@ def _validate_colocate_generation(config: Mapping[str, Any]) -> None:
 
 def validate_colocate_async_config(config: Mapping[str, Any]) -> ColocateAsyncConfig:
     """Admit single-node Qwen3 dense GRPO with internal or existing Codex sampling."""
+    _require_async(config.get("agentic", {}).get("branch_after_turn") is None,
+                   "agentic.branch_after_turn requires synchronous training")
     validate_unified_config(config)
     _require_async("async_training" not in config, "Choose either async_training or colocate_async")
     settings = ColocateAsyncConfig.from_mapping(required_mapping(config, "colocate_async"))
