@@ -288,6 +288,28 @@ def test_sync_generate_executes_complete_http_generation_pipeline(
     assert version_calls == ["version", "version"]
 
 
+def test_remote_tp_mismatch_stops_generation_before_version_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A healthy TP/CP group must observe a different group's failure before contacting the server."""
+    engine = VLLMGenerationEngine(_model(), {"vllm": {}}, client=object())
+    engine.configure_trainer_tensor_parallel(group="tp", tp_rank=0, tp_size=2, request_rank=0, request_size=2)
+    request = GenerationRequest(
+        input_ids=torch.tensor([[1, 2]]), attention_mask=torch.ones((1, 2), dtype=torch.bool), settings=_settings(),
+    )
+
+    def gather(output: list[Any], value: Any, group: Any = None) -> None:
+        if group == "tp":
+            output[:] = [value, value]
+        else:
+            assert value is None and len(output) == 4
+            output[2:] = ["different rollout requests"] * 2
+
+    monkeypatch.setattr(vllm_module.dist, "get_world_size", lambda: 4)
+    monkeypatch.setattr(vllm_module.dist, "all_gather_object", gather)
+    monkeypatch.setattr(engine, "_ensure_client", lambda: pytest.fail("generation started after a mismatch"))
+    with pytest.raises(RuntimeError, match="TP request validation.*different rollout requests"):
+        engine._generate_tp_owned(request)
+
+
 def test_tp_owner_generates_once_and_broadcasts_complete_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

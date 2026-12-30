@@ -52,6 +52,118 @@ DeepSeek implementation lives in `hyper_rl/agentic/ds_harness/`; YAML runner and
 Completed sessions retain dummy batch rows so all distributed ranks execute the same number of generation collectives.
 Dummy outputs are discarded and never enter training.
 
+#### In-process snapshots for standard white-box sessions
+
+Opt in only for environments that can restore their full state. Implement the `SnapshotEnvironment` protocol with
+a nonempty `snapshot_version`, asynchronous `snapshot() -> bytes` and `restore(state: bytes) -> None`.
+The environment owns its random streams, reversible tool state and schema. The session preserves exact tokens,
+action masks, sampled probabilities, rewards, history, policy identity and budgets.
+The [multi-turn GSM8K calculator](../examples/gsm8k/agent.py) uses empty bytes because it keeps no mutable state between calls.
+
+Capture on the environment owner after `start()` or `apply()` completes and before the next generation.
+The example assumes an active GSM8K session and a caller-verified serving version.
+
+```python
+from examples.gsm8k.agent import build_gsm8k_environment
+from hyper_rl.agentic import AgentSession
+
+saved = await session.snapshot()
+replay = await AgentSession.from_snapshot(
+    saved, build_gsm8k_environment, policy_version=served_version
+)
+try:
+    transition = await replay.apply(next_action)
+finally:
+    await replay.close()
+```
+
+The factory must create a fresh environment each time. Restore skips reset and previous tools.
+Encoder functions and bound methods must be stateless. Stateful encoders implement `clone_for_snapshot()`
+and return independent copies. In-flight, closed, terminal, version-mismatched and unsupported sessions are rejected.
+Do not opt in tools with irreversible side effects.
+
+Use `from_snapshot()` for replay. It retains the candidate identity and prefix loss mask.
+The default training loop never captures a snapshot.
+
+#### Sampling a group of continuations
+
+For local GRPO experiments, use a single-process owner with a registered, reversible environment.
+Set `runner.num_samples` at construction and use the same interaction mode and token and turn limits as the parent.
+Here `saved` is the snapshot above and `preparer` is an `ExperiencePreparer` configured for GRPO.
+
+```python
+branches = await runner.rollout_branches_async(
+    saved, snapshot_id="after-calculator-1", policy_version=served_version
+)
+targets = preparer.prepare_targets(branches)
+```
+
+Choose a distinct `snapshot_id` at each fork point within the parent episode. Reusing it reproduces the same
+group identity and, with a fixed seed, the same per-turn sampling seeds. Each builder receives the restored task
+settings, a common `EpisodeContext.branch_group_id` and a distinct zero-based `sample_index`. Isolate any
+external workspace by both identifiers. The engine must report its published version and each response's worker version.
+
+The first generation sees the exact saved tokens. Prefix actions remain visible to attention but have zero direct
+loss. The environment sees the full cumulative reward and turn index. The training reward, component totals,
+tool counters and turn diagnostics include only new transitions. Return incremental rewards so terminal scoring
+does not count earlier rewards again. Keep every sibling, including wrong answers, together through target estimation.
+A single continuation is useful for replay checks but provides no relative advantage.
+
+Setup, tool or generation failures reject the whole group. Nested forks, deferred reward models and distributed
+runners are unsupported. This explicit API does not schedule branches in the default trainer.
+
+#### Branching in synchronous GRPO training
+
+For a reversible internal environment, merge these fields into a synchronous GRPO recipe.
+Choose an environment that stays active through the selected turn. A compatible recipe also accepts
+`--agentic.branch_after_turn=1` on the command line.
+
+```yaml
+agentic:
+  runner: internal
+  interaction_mode: multi_turn
+  max_turns: 3
+  branch_after_turn: 1
+rollout:
+  num_return_sequences: 4
+```
+
+The training manager samples one parent per distinct prompt ID. After its first action and feedback,
+the manager takes a snapshot and restores four independent candidates. Each candidate has at most
+two more actions and inherits the parent's remaining token budget. Generation time includes the parent
+once. Action counts, training rewards and loss masks cover the suffix. Evaluation still runs one
+complete episode from the original question.
+
+Omit `agentic.branch_after_turn` or set it to `null` for ordinary sampling. The turn must be a positive
+integer below `max_turns`, with at least two candidates. An early final answer, exhausted context,
+failed restore or policy mismatch rejects the whole training batch before optimization.
+The trainer does not retry or mix in full episodes. Asynchronous training, external runners,
+model rewards and distillation are unsupported for this option.
+
+With distributed training, each data-parallel rank processes different prompts. The first rank in
+each training TP × CP group runs the parent environment, takes its snapshot and restores all K siblings.
+Peers replay the ordered observations and transitions. Snapshots and tool handles stay on the owner.
+Prompt IDs must be unique across owners. All ranks agree on the fork turn, group size and policy version
+before sampling. Even ranks whose candidates finish early participate in the remaining collective calls.
+If one parent cannot fork, all ranks reject the update.
+
+The [eight-rank tests](../tests/st/test_distributed_branches.py) cover DP8 and DP2 × TP2 × CP2.
+Both use vLLM DP4 × TP2. For Qwen3 training with CP, use the
+[unified V4 recipe](../examples/consistency/configs/qwen3_4b_rl.yaml) with
+`train.accelerator.dp_shard=2`, `tp=2` and `cp=2`. Native Qwen3 requires CP1.
+The tests supply their own reversible environment. A single-turn GSM8K scorer cannot fork.
+
+Run the Gloo contract from the repository root. Run the second command separately inside the
+configured Ascend runtime with the pinned wheel, V4 kernels, Qwen3-4B weights and GSM8K Parquet splits.
+The synthetic suffix score checks gradients and policy publication. Measure task accuracy separately.
+
+```bash
+PYTHONPATH="$PWD" python -m pytest -q tests/st/test_distributed_branches.py::test_distributed_branches
+
+RL_ST_MODEL=/models/Qwen3-4B RL_ST_DATA=/data RL_ST_DEVICES=0,1,2,3,4,5,6,7 RL_ST_BACKEND=host \
+  python -m pytest -q tests/st/test_distributed_branches.py -k test_branch_training
+```
+
 ### Single-Turn Code Environment
 
 `examples.code.agent` registers `code_stdio`, using the same internal runner for one Python stdio generation and remote grading.

@@ -80,6 +80,8 @@ def command(case: Case, model: Path, data: Path, output: Path, image: str,
         raise ValueError("RL_ST_HCCL_BASE_PORT must leave room for a 100-port range")
     env.update(HCCL_IF_BASE_PORT=str(hccl_port),
                HCCL_NPU_SOCKET_PORT_RANGE=f"{hccl_port}-{hccl_port + 99}")
+    if case.cp > 1:
+        env["HCCL_DETERMINISTIC"] = "true"
     env["RL_ST_MASTER_PORT"] = str(master_port if master_port is not None else hccl_port - 1)
     if host_runner():
         env.update(PYTHONPATH=os.pathsep.join(filter(None, (str(ROOT), os.getenv("PYTHONPATH")))),

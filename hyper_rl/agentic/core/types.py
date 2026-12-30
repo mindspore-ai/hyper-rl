@@ -142,6 +142,7 @@ class EpisodeContext:
         repr=False,
         compare=False,
     )
+    branch_group_id: Optional[str] = None
 
     def __post_init__(self) -> None:
         """Validate stable episode identity, limits, and scheduling mode."""
